@@ -4598,7 +4598,7 @@
 
   <!-- UPDATE AVAILABLE PROMPT -->
   {#if updateInfo}
-    <div class="fixed top-4 left-1/2 -translate-x-1/2 z-[60] flex items-center gap-3 rounded-full bg-[#18181b]/95 ring-1 ring-white/[0.14] px-4 py-2 text-xs font-semibold text-white shadow-2xl animate-menu-open max-w-[calc(100vw-2rem)]">
+    <div class="fixed top-[calc(var(--safe-top,0px)+1rem)] left-1/2 -translate-x-1/2 z-[60] flex items-center gap-3 rounded-full bg-[#18181b]/95 ring-1 ring-white/[0.14] px-4 py-2 text-xs font-semibold text-white shadow-2xl animate-menu-open max-w-[calc(100vw-2rem)]">
       <span class="truncate">RMusic v{updateInfo.version} tersedia{updateInfo.auto ? ' — memperbarui otomatis…' : ''}</span>
       {#if !updateInfo.auto}
         <button type="button" disabled={updateBusy} onclick={async () => { updateBusy = true; try { await updateInfo?.apply(); } catch { updateBusy = false; } }} class="px-2.5 py-0.5 rounded-full bg-white text-black text-[11px] font-bold shrink-0 disabled:opacity-60">{updateBusy ? 'Memproses…' : 'Update'}</button>
@@ -4609,7 +4609,7 @@
 
   <!-- HANDOFF PROMPT -->
   {#if handoffPrompt}
-    <div class="fixed top-4 left-1/2 -translate-x-1/2 z-[60] flex items-center gap-3 rounded-full bg-[#18181b]/95 ring-1 ring-white/[0.14] px-4 py-2 text-xs font-semibold text-white shadow-2xl animate-menu-open max-w-[calc(100vw-2rem)]">
+    <div class="fixed top-[calc(var(--safe-top,0px)+1rem)] left-1/2 -translate-x-1/2 z-[60] flex items-center gap-3 rounded-full bg-[#18181b]/95 ring-1 ring-white/[0.14] px-4 py-2 text-xs font-semibold text-white shadow-2xl animate-menu-open max-w-[calc(100vw-2rem)]">
       <span class="truncate">Continue "{handoffPrompt.title}" from your other device?</span>
       <button type="button" onclick={acceptHandoffPlay} class="px-2.5 py-0.5 rounded-full bg-white text-black text-[11px] font-bold shrink-0">Play here</button>
       <button type="button" onclick={() => { handoffPrompt = null; if (handoffTimeout) clearTimeout(handoffTimeout); }} class="px-2 py-0.5 rounded-full bg-white/12 text-white text-[11px] font-bold shrink-0"><Icon name="x" size={13} /></button>

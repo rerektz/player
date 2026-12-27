@@ -1,12 +1,46 @@
 <script lang="ts">
   import { onMount, tick } from 'svelte';
   import { invoke } from '@tauri-apps/api/core';
+  import { getVersion } from '@tauri-apps/api/app';
+  import { checkForUpdates, type UpdateInfo } from '../lib/updater';
   import type { AppSettings, DownloadStats } from '../types';
   import { resolveStreamingQuality, isCellularNetwork } from '../lib/networkQuality';
   import { pickFolderUniversal } from '../utils/audioInfo';
   import { errorMessage } from '../lib/errors';
   import ConfirmDialog from './ConfirmDialog.svelte';
   import Icon from './Icon.svelte';
+
+  let appVersion = $state('0.6.6');
+  let checkingUpdate = $state(false);
+  let foundUpdate = $state<UpdateInfo | null>(null);
+  let updateStatus = $state('');
+
+  $effect(() => {
+    getVersion().then((v) => { if (v) appVersion = v; }).catch(() => {});
+  });
+
+  async function handleManualUpdateCheck() {
+    if (checkingUpdate) return;
+    checkingUpdate = true;
+    updateStatus = '';
+    try {
+      const u = await checkForUpdates(true);
+      if (u) {
+        foundUpdate = u;
+        updateStatus = `Update v${u.version} tersedia`;
+        onShowToast(`Update v${u.version} tersedia`);
+      } else {
+        foundUpdate = null;
+        updateStatus = 'Sudah versi terbaru';
+        onShowToast('Sudah versi terbaru');
+      }
+    } catch {
+      updateStatus = 'Gagal cek update';
+      onShowToast('Gagal cek update');
+    } finally {
+      checkingUpdate = false;
+    }
+  }
   
   interface Props {
     settings: AppSettings;
@@ -842,7 +876,7 @@
                   </div>
                   <div class="min-w-0 flex-1">
                     <h4 class="text-sm font-semibold text-white">Miscellaneous</h4>
-                    <p class="text-xs text-muted-fg mt-0.5">RMusic v0.6.0, licenses, open source</p>
+                    <p class="text-xs text-muted-fg mt-0.5">RMusic v{appVersion}, licenses, open source</p>
                   </div>
                 </div>
                 <Icon name="chevron-right" size={15} class="text-muted-fg/80 shrink-0 ml-2" />
@@ -1324,10 +1358,33 @@
                 <div class="h-14 w-14 rounded-2xl bg-black/60 ring-1 ring-inset ring-white/[0.1] flex items-center justify-center p-2 mx-auto shadow-md">
                   <img src="/logo.png" alt="RMusic" class="h-full w-full object-contain" />
                 </div>
-                <h3 class="text-base font-bold text-white">RMusic v0.6.0</h3>
+                <h3 class="text-base font-bold text-white">RMusic v{appVersion}</h3>
                 <p class="text-xs text-muted-fg">Zero-Copy Rust Audio Engine • Zero Ads</p>
                 <div class="pt-1 text-xs text-muted-fg">
                   High-Performance Music Streaming Client
+                </div>
+                <div class="pt-3 flex flex-col items-center gap-2">
+                  {#if foundUpdate}
+                    <button
+                      type="button"
+                      onclick={() => foundUpdate?.apply().catch(() => onShowToast('Gagal membuka tautan update'))}
+                      class="rm-btn-primary px-4 py-2 rounded-full text-xs font-semibold cursor-pointer"
+                    >
+                      Unduh &amp; Update v{foundUpdate.version}
+                    </button>
+                  {:else}
+                    <button
+                      type="button"
+                      disabled={checkingUpdate}
+                      onclick={handleManualUpdateCheck}
+                      class="rm-btn-secondary px-4 py-2 rounded-full text-xs font-semibold cursor-pointer disabled:opacity-60"
+                    >
+                      {checkingUpdate ? 'Memeriksa…' : 'Cek Update'}
+                    </button>
+                  {/if}
+                  {#if updateStatus}
+                    <p class="text-[11px] text-muted-fg">{updateStatus}</p>
+                  {/if}
                 </div>
               </div>
             {/if}
