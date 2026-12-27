@@ -199,12 +199,11 @@ class MainActivity : TauriActivity() {
         when (focusChange) {
             AudioManager.AUDIOFOCUS_LOSS -> {
                 hasAudioFocus = false
-                resumeOnFocusGain = false
                 dispatchToJs("pause")
             }
             AudioManager.AUDIOFOCUS_LOSS_TRANSIENT -> {
-                resumeOnFocusGain = isPlayingState
-                dispatchToJs("pause")
+                resumeOnFocusGain = resumeOnFocusGain || isPlayingState
+                dispatchToJs("pause", transientFocusLoss = true)
             }
             AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK -> {
                 // Keep playing through notification sounds
@@ -579,8 +578,12 @@ class MainActivity : TauriActivity() {
         }
     }
 
-    fun dispatchToJs(action: String, arg: Long? = null) {
+    fun dispatchToJs(action: String, arg: Long? = null, transientFocusLoss: Boolean = false) {
         runOnUiThread {
+            if (action == "pause" && !transientFocusLoss && resumeOnFocusGain) {
+                resumeOnFocusGain = false
+                if (!isPlayingState) updateMediaPlaybackState(false, lastPositionSecs)
+            }
             val js = if (action == "like") {
                 "try { const btn = document.querySelector('button[title=\"Favorite\"], button[title=\"Sukai lagu\"], button[title=\"Hapus dari Favorit\"], button[aria-label=\"Like\"]'); if (btn) { btn.click(); } else { window.dispatchEvent(new CustomEvent('plugin:core-player:like')); } } catch (_) {}"
             } else if (arg != null) {
@@ -660,6 +663,7 @@ class MainActivity : TauriActivity() {
                             decoded
                         }
                         runOnUiThread {
+                            if (lastArtworkUrl != artworkUrl) return@runOnUiThread
                             currentArtworkBitmap = bmp
                             updateMediaMetadata(lastTitle, lastArtist, lastAlbum, lastDurationSecs, isPlayingState, null)
                         }
@@ -690,8 +694,8 @@ class MainActivity : TauriActivity() {
                     }
                 } catch (_: Exception) {}
             } else {
-                unregisterAudioBecomingNoisy()
                 if (!resumeOnFocusGain) {
+                    unregisterAudioBecomingNoisy()
                     abandonAudioFocus()
                     try {
                         if (wakeLock?.isHeld == true) {
@@ -802,7 +806,7 @@ class MainActivity : TauriActivity() {
                 }
             }
         } else {
-            RMusicPlaybackService.demotePaused()
+            if (!resumeOnFocusGain) RMusicPlaybackService.demotePaused()
             notificationManager?.notify(NOTIFICATION_ID, notif)
         }
     }

@@ -1,5 +1,7 @@
 import type { AlbumInfo, ArtistInfo, TrackInfo } from '../types';
 import { library, type LocalPlaylist } from '../library';
+import { accountId, accountKey, accountRevision, selectAccount } from './accountScope';
+import { drain, enqueue, hasPending, pendingVersion } from './cloudOutbox';
 import { loadString, removeKey, saveString } from './storage';
 import { emailToUsername, normalizeUsername, supabase, usernameToEmail } from './supabaseClient';
 
@@ -28,21 +30,10 @@ export interface CloudUserStatePayload {
 const DIRTY_KEY = 'rmusic_cloud_dirty';
 const LAST_SYNC_KEY = 'rmusic_cloud_last_sync';
 
-let activeSyncPromise: Promise<CloudSyncSummary | null> | null = null;
-let userStateTimer: ReturnType<typeof setTimeout> | null = null;
-let pendingUserState: CloudUserStatePayload = {};
-
-function markDirty() {
-  saveString(DIRTY_KEY, '1');
-}
-
-function clearDirty() {
-  removeKey(DIRTY_KEY);
-  saveString(LAST_SYNC_KEY, String(Date.now()));
-}
+let active: { scope: number; promise: Promise<CloudSyncSummary> } | undefined;
 
 export function getLastCloudSyncAt(): number | null {
-  const raw = loadString(LAST_SYNC_KEY);
+  const raw = loadString(accountKey(LAST_SYNC_KEY));
   if (!raw) return null;
   const n = Number(raw);
   return Number.isFinite(n) && n > 0 ? n : null;
@@ -108,6 +99,7 @@ export async function signInWithUsername(
     throw new Error(translateAuthError(error));
   }
   const user = data.user;
+  selectAccount(user.id);
   return {
     loggedIn: true,
     userId: user.id,
@@ -139,6 +131,7 @@ export async function signUpWithUsername(
       'Akun dibuat tetapi belum aktif. Matikan "Confirm email" di Supabase Dashboard -> Authentication -> Providers -> Email.'
     );
   }
+  selectAccount(data.user.id);
   return {
     loggedIn: true,
     userId: data.user.id,
@@ -148,17 +141,14 @@ export async function signUpWithUsername(
 }
 
 export async function signOutCloud(): Promise<void> {
-  if (userStateTimer) {
-    clearTimeout(userStateTimer);
-    userStateTimer = null;
-  }
-  pendingUserState = {};
-  removeKey(DIRTY_KEY);
-  await supabase.auth.signOut().catch(() => {});
+  const { error } = await supabase.auth.signOut({ scope: 'local' });
+  if (error) throw new Error(translateAuthError(error));
+  selectAccount(null);
 }
 
 export function onCloudAuthChange(cb: (account: CloudAccountInfo) => void): () => void {
   const { data } = supabase.auth.onAuthStateChange((_event, session) => {
+    selectAccount(session?.user?.id ?? null);
     if (!session?.user) {
       cb({ loggedIn: false, userId: null, username: null, lastSyncedAt: getLastCloudSyncAt() });
       return;
@@ -176,281 +166,118 @@ export function onCloudAuthChange(cb: (account: CloudAccountInfo) => void): () =
   return () => data.subscription.unsubscribe();
 }
 
-async function getActiveUserId(): Promise<{ userId: string; username: string } | null> {
-  const { data } = await supabase.auth.getSession();
-  const user = data.session?.user;
-  if (!user) return null;
-  const username =
-    (user.user_metadata?.username as string | undefined) || emailToUsername(user.email);
-  return { userId: user.id, username: username || 'user' };
-}
-
-/**
- * Full bidirectional merge between local `library` and Supabase tables.
- * Safe to call concurrently — deduplicates via `activeSyncPromise`.
- */
-export async function syncCloudLibrary(
-  onUserStatePulled?: (state: CloudUserStatePayload) => void
-): Promise<CloudSyncSummary | null> {
-  if (activeSyncPromise) return activeSyncPromise;
-
-  activeSyncPromise = (async () => {
-    const auth = await getActiveUserId();
-    if (!auth) return null;
-
-    const [likesRes, playlistsRes, historyRes, stateRes] = await Promise.all([
-      supabase
-        .from('liked_tracks')
-        .select('video_id, track_data, liked_at')
-        .eq('user_id', auth.userId)
-        .order('liked_at', { ascending: false }),
-      supabase
-        .from('playlists')
-        .select('id, name, description, tracks_data, created_at')
-        .eq('user_id', auth.userId)
-        .order('updated_at', { ascending: false }),
-      supabase
-        .from('play_history')
-        .select('video_id, track_data, played_at')
-        .eq('user_id', auth.userId)
-        .order('played_at', { ascending: false })
-        .limit(50),
-      supabase
-        .from('user_state')
-        .select('settings, saved_albums, saved_artists, taste_profile, last_session')
-        .eq('user_id', auth.userId)
-        .maybeSingle(),
-    ]);
-
-    if (likesRes.error || playlistsRes.error || historyRes.error || stateRes.error) {
-      markDirty();
-      throw new Error(
-        likesRes.error?.message ||
-          playlistsRes.error?.message ||
-          historyRes.error?.message ||
-          stateRes.error?.message ||
-          'Gagal sinkronisasi ke Supabase'
-      );
-    }
-
-    const cloudLikes = (likesRes.data || [])
-      .map((r) => r.track_data as TrackInfo)
-      .filter((t) => t && t.id);
-
-    const cloudPlaylists: LocalPlaylist[] = (playlistsRes.data || []).map((p) => ({
-      id: p.id,
-      name: p.name,
-      description: p.description ?? undefined,
-      created_at: Number(p.created_at) || Date.now(),
-      tracks: Array.isArray(p.tracks_data) ? (p.tracks_data as TrackInfo[]) : [],
-    }));
-
-    const cloudHistory = (historyRes.data || [])
-      .map((r) => r.track_data as TrackInfo)
-      .filter((t) => t && t.id);
-
-    const cloudState = (stateRes.data || null) as CloudUserStatePayload | null;
-
-    const merged = library.mergeCloudSync({
-      liked_tracks: cloudLikes,
-      playlists: cloudPlaylists,
-      history: cloudHistory,
-      saved_albums: Array.isArray(cloudState?.saved_albums) ? cloudState.saved_albums : undefined,
-      saved_artists: Array.isArray(cloudState?.saved_artists) ? cloudState.saved_artists : undefined,
-    });
-
-    if (cloudState && onUserStatePulled) {
-      onUserStatePulled(cloudState);
-    }
-
-    // Push any local-only records up to Supabase so all devices converge.
-    const cloudLikeIds = new Set(cloudLikes.map((t) => t.id));
-    const missingLikes = merged.liked_tracks.filter((t) => t.id && !cloudLikeIds.has(t.id));
-    if (missingLikes.length > 0) {
-      const now = Date.now();
-      await supabase.from('liked_tracks').upsert(
-        missingLikes.map((t, i) => ({
-          user_id: auth.userId,
-          video_id: t.id,
-          track_data: t,
-          liked_at: new Date(now - i * 1000).toISOString(),
-        })),
-        { onConflict: 'user_id,video_id' }
-      );
-    }
-
-    const localCustomPlaylists = merged.playlists.filter((p) => p.id !== 'favs');
-    const cloudPlMap = new Map(cloudPlaylists.map((p) => [p.id, p]));
-    const playlistsToPush = localCustomPlaylists.filter((lp) => {
-      const cp = cloudPlMap.get(lp.id);
-      if (!cp) return true;
-      return lp.tracks.length !== cp.tracks.length || lp.name !== cp.name;
-    });
-    if (playlistsToPush.length > 0) {
-      await supabase.from('playlists').upsert(
-        playlistsToPush.map((p) => ({
-          user_id: auth.userId,
-          id: p.id,
-          name: p.name,
-          description: p.description ?? null,
-          tracks_data: p.tracks,
-          created_at: p.created_at || Date.now(),
-          updated_at: new Date().toISOString(),
-        })),
-        { onConflict: 'user_id,id' }
-      );
-    }
-
-    const cloudHistoryIds = new Set(cloudHistory.map((t) => t.id));
-    const missingHistory = merged.recently_played
-      .filter((t) => t.id && !cloudHistoryIds.has(t.id))
-      .slice(0, 30);
-    if (missingHistory.length > 0) {
-      const now = Date.now();
-      await supabase.from('play_history').upsert(
-        missingHistory.map((t, i) => ({
-          user_id: auth.userId,
-          video_id: t.id,
-          track_data: t,
-          played_at: new Date(now - i * 1000).toISOString(),
-        })),
-        { onConflict: 'user_id,video_id' }
-      );
-    }
-
-    if (!cloudState) {
-      await supabase.from('user_state').upsert(
-        {
-          user_id: auth.userId,
-          username: auth.username,
-          saved_albums: merged.saved_albums,
-          saved_artists: merged.saved_artists,
-          updated_at: new Date().toISOString(),
-        },
-        { onConflict: 'user_id' }
-      );
-    }
-
-    clearDirty();
-    return {
-      likedCount: merged.liked_tracks.length,
-      playlistCount: localCustomPlaylists.length,
-      historyCount: merged.recently_played.length,
-      userState: cloudState,
-    };
-  })().finally(() => {
-    activeSyncPromise = null;
-  });
-
-  return activeSyncPromise;
-}
-
-export function syncLikeToCloud(track: TrackInfo, liked: boolean): void {
-  if (!track?.id) return;
-  void (async () => {
-    const auth = await getActiveUserId();
-    if (!auth) return;
-    const res = liked
-      ? await supabase.from('liked_tracks').upsert(
-          {
-            user_id: auth.userId,
-            video_id: track.id,
-            track_data: track,
-            liked_at: new Date().toISOString(),
-          },
-          { onConflict: 'user_id,video_id' }
-        )
-      : await supabase
-          .from('liked_tracks')
-          .delete()
-          .eq('user_id', auth.userId)
-          .eq('video_id', track.id);
-    if (res.error) markDirty();
-  })().catch(() => markDirty());
-}
-
-export function syncPlaylistToCloud(playlist: LocalPlaylist): void {
-  if (!playlist?.id || playlist.id === 'favs') return;
-  void (async () => {
-    const auth = await getActiveUserId();
-    if (!auth) return;
-    const res = await supabase.from('playlists').upsert(
-      {
-        user_id: auth.userId,
-        id: playlist.id,
-        name: playlist.name,
-        description: playlist.description ?? null,
-        tracks_data: playlist.tracks || [],
-        created_at: playlist.created_at || Date.now(),
-        updated_at: new Date().toISOString(),
-      },
-      { onConflict: 'user_id,id' }
-    );
-    if (res.error) markDirty();
-  })().catch(() => markDirty());
-}
-
-export function deletePlaylistFromCloud(playlistId: string): void {
-  if (!playlistId || playlistId === 'favs') return;
-  void (async () => {
-    const auth = await getActiveUserId();
-    if (!auth) return;
-    const res = await supabase
-      .from('playlists')
-      .delete()
-      .eq('user_id', auth.userId)
-      .eq('id', playlistId);
-    if (res.error) markDirty();
-  })().catch(() => markDirty());
-}
-
-export function syncHistoryToCloud(track: TrackInfo): void {
-  if (!track?.id || track.id.startsWith('local_')) return;
-  void (async () => {
-    const auth = await getActiveUserId();
-    if (!auth) return;
-    const res = await supabase.from('play_history').upsert(
-      {
-        user_id: auth.userId,
-        video_id: track.id,
-        track_data: track,
-        played_at: new Date().toISOString(),
-      },
-      { onConflict: 'user_id,video_id' }
-    );
-    if (res.error) markDirty();
-  })().catch(() => markDirty());
-}
-
-export function syncUserStateToCloud(partial: CloudUserStatePayload): void {
-  pendingUserState = { ...pendingUserState, ...partial };
-  if (userStateTimer) clearTimeout(userStateTimer);
-  userStateTimer = setTimeout(() => {
-    const payload = pendingUserState;
-    pendingUserState = {};
-    userStateTimer = null;
-    void (async () => {
-      const auth = await getActiveUserId();
-      if (!auth) return;
-      const res = await supabase.from('user_state').upsert(
-        {
-          user_id: auth.userId,
-          username: auth.username,
-          ...payload,
-          updated_at: new Date().toISOString(),
-        },
-        { onConflict: 'user_id' }
-      );
-      if (res.error) markDirty();
-    })().catch(() => markDirty());
-  }, 2000);
-}
-
-export async function flushCloudSyncIfDirty(): Promise<void> {
-  if (loadString(DIRTY_KEY) !== '1') return;
-  try {
-    await syncCloudLibrary();
-  } catch {
-    // Keep dirty flag for next online/sync cycle.
+async function fetchRows(table: 'liked_tracks' | 'playlists', order: string) {
+  const owner = accountId();
+  const rows = [];
+  const page = 500;
+  for (;;) {
+    const { data, error } = await supabase.from(table).select('*').eq('user_id', owner)
+      .order(order, { ascending: false }).order(table === 'playlists' ? 'id' : 'video_id')
+      .range(rows.length, rows.length + page - 1);
+    if (error) throw new Error(error.message);
+    rows.push(...data);
+    if (data.length < page) return rows;
   }
+}
+
+async function synchronize(owner: string, scope: number): Promise<CloudSyncSummary> {
+  const assertCurrent = () => {
+    if (scope !== accountRevision()) throw new Error('Akun berubah saat sinkronisasi.');
+  };
+  const { data, error } = await supabase.auth.getSession();
+  if (error || data.session?.user.id !== owner) throw new Error('Sesi cloud berubah.');
+  for (let attempt = 0; attempt < 3; attempt++) {
+    assertCurrent();
+    await drain();
+    assertCurrent();
+    const version = pendingVersion();
+    const [likes, playlists, history, state] = await Promise.all([
+      fetchRows('liked_tracks', 'liked_at'),
+      fetchRows('playlists', 'updated_at'),
+      supabase.from('play_history').select('track_data, played_at').eq('user_id', owner)
+        .order('played_at', { ascending: false }).limit(50),
+      supabase.from('user_state').select('settings, saved_albums, saved_artists, taste_profile, last_session')
+        .eq('user_id', owner).maybeSingle(),
+    ]);
+    assertCurrent();
+    if (history.error || state.error) throw new Error(history.error?.message || state.error?.message);
+    // An edit while the snapshot was in flight must survive this refresh.
+    if (version !== pendingVersion() || hasPending()) continue;
+    const userState = state.data as CloudUserStatePayload | null;
+    const tracks = (rows: { track_data: TrackInfo }[]) =>
+      rows.map(row => row.track_data).filter(t => t?.id);
+    const merged = library.applyCloudSnapshot({
+      liked_tracks: tracks(likes),
+      playlists: playlists.map(p => ({
+        id: p.id, name: p.name, description: p.description ?? undefined,
+        created_at: Number(p.created_at) || Date.now(),
+        tracks: Array.isArray(p.tracks_data) ? p.tracks_data : []
+      })),
+      recently_played: tracks(history.data ?? []),
+      saved_albums: Array.isArray(userState?.saved_albums) ? userState.saved_albums : undefined,
+      saved_artists: Array.isArray(userState?.saved_artists) ? userState.saved_artists : undefined,
+    });
+    removeKey(accountKey(DIRTY_KEY));
+    saveString(accountKey(LAST_SYNC_KEY), String(Date.now()));
+    return { likedCount: merged.liked_tracks.length, playlistCount: merged.playlists.length - 1,
+      historyCount: merged.recently_played.length, userState };
+  }
+  throw new Error('Koleksi berubah saat sinkronisasi. Coba lagi.');
+}
+
+export async function syncCloudLibrary(onPull?: (state: CloudUserStatePayload) => void) {
+  const owner = accountId();
+  if (!owner) return null;
+  const scope = accountRevision();
+  if (active?.scope !== scope) {
+    const dirty = accountKey(DIRTY_KEY);
+    const promise = synchronize(owner, scope).catch(err => {
+      saveString(dirty, '1');
+      throw err;
+    }).finally(() => { if (active?.scope === scope) active = undefined; });
+    active = { scope, promise };
+  }
+  const result = await active.promise;
+  if (scope !== accountRevision()) return null;
+  if (result.userState) onPull?.(result.userState);
+  return result;
+}
+
+export function syncLikeToCloud(track: TrackInfo, liked: boolean) {
+  if (track?.id) enqueue('liked_tracks', track.id, liked ?
+    { track_data: track, liked_at: new Date().toISOString() } : null);
+}
+
+export function syncPlaylistToCloud(p: LocalPlaylist, field?: 'name' | 'tracks') {
+  if (!p?.id || p.id === 'favs') return;
+  if (field) {
+    const patch = field === 'name' ? { name: p.name } : { tracks_data: p.tracks };
+    enqueue('playlists', p.id, { ...patch, updated_at: new Date().toISOString() });
+    return;
+  }
+  enqueue('playlists', p.id, {
+    name: p.name, description: p.description ?? null, tracks_data: p.tracks,
+    created_at: p.created_at, updated_at: new Date().toISOString()
+  });
+}
+
+export function deletePlaylistFromCloud(id: string) {
+  if (id && id !== 'favs') enqueue('playlists', id, null);
+}
+
+export function syncHistoryToCloud(track: TrackInfo) {
+  if (track?.id && !track.id.startsWith('local_')) enqueue('play_history', track.id,
+    { track_data: track, played_at: new Date().toISOString() });
+}
+
+export function syncUserStateToCloud(partial: CloudUserStatePayload) {
+  if (partial.settings && typeof partial.settings === 'object') {
+    const { custom_download_dir, ...settings } = partial.settings as Record<string, unknown>;
+    partial = { ...partial, settings };
+  }
+  enqueue('user_state', 'state', { ...partial, updated_at: new Date().toISOString() });
+}
+
+export async function flushCloudSyncIfDirty() {
+  if (hasPending() || loadString(accountKey(DIRTY_KEY)) === '1') return syncCloudLibrary();
 }

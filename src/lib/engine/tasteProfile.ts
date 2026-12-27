@@ -1,3 +1,4 @@
+import { accountKey } from '../accountScope';
 import type { TrackInfo } from '../../types';
 import { loadJSON, saveJSON } from '../storage';
 
@@ -98,8 +99,10 @@ export class TasteProfileManager {
     this.data = this.load();
   }
 
+  reload() { this.data = this.load(); }
+
   private load(): TasteProfileStore {
-    const parsed = loadJSON<TasteProfileStore>(STORAGE_KEY);
+    const parsed = loadJSON<TasteProfileStore>(accountKey(STORAGE_KEY));
     if (parsed && typeof parsed.tracks === 'object' && typeof parsed.artists === 'object') {
       // Drop stale entries (90 days) so the profile does not grow forever.
       const cutoff = Date.now() - 90 * 24 * 60 * 60 * 1000;
@@ -120,7 +123,7 @@ export class TasteProfileManager {
   }
 
   private save(): void {
-    saveJSON(STORAGE_KEY, this.data);
+    saveJSON(accountKey(STORAGE_KEY), this.data);
   }
 
   public getDecayedScore(score: number, lastPlayedEpochMs: number): number {

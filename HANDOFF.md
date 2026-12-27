@@ -1,8 +1,14 @@
 # RMusic — Engineering & Handoff Notes
 
-Catatan status terkini untuk agent/developer berikutnya yang mengerjakan **RMusic** (`v0.6.0`).
+Catatan status terkini untuk agent/developer berikutnya yang mengerjakan **RMusic** (`v0.6.8`).
 
 ---
+
+## Pemeriksaan pemutaran Android
+
+- Rust mengatur pengunduhan audio lagu berikutnya. Frontend menyiapkan lirik dan sampul. Permintaan pemulihan mengikuti generasi lagu yang sedang aktif.
+- Uji jaringan lambat, perpindahan Wi-Fi ke seluler, layar terkunci, panggilan sementara, pelepasan headset, serta skip saat buffering. Pastikan lagu lama tidak kembali setelah skip. Setelah batas pemulihan tercapai, Play membuka ulang lagu dari posisi terakhir.
+- Verifikasi dengan perangkat nyata sebelum merilis APK. Tes desktop tidak mengukur latensi jaringan Android.
 
 ## 1. Ringkasan Arsitektur
 - **Frontend**: Svelte 5 + TypeScript + Tailwind CSS v4 + Vite (`src/`)
@@ -21,12 +27,13 @@ Catatan status terkini untuk agent/developer berikutnya yang mengerjakan **RMusi
   - `src/lib/supabaseClient.ts`: memetakan `username` (`[a-z0-9._-]`, 3–30 karakter) ↔ `<username>@rmusic.app`. Di Supabase Auth Dashboard, **Confirm email = OFF** agar daftar/masuk langsung aktif tanpa verifikasi email.
   - `src/components/CloudAccountModal.svelte`: UI Masuk/Daftar bergaya Spotify + ringkasan sync akun.
   - `src/components/OnboardingModal.svelte`: onboarding diarahkan ke RMusic Cloud (bukan Google/YouTube login).
-  - `src/lib/freshReset.ts` (diimpor pertama di `src/main.ts`): membersihkan `localStorage` lama satu kali (`rmusic_supabase_fresh_v1`) saat build baru pertama kali dibuka agar data lama/nyangkut tidak terbawa.
+  - Data lama tetap tersedia dalam profil tamu. Koleksi, sesi, antrean, riwayat pencarian dan profil selera menggunakan kunci per akun di src/lib/accountScope.ts.
 - **Database Schema & RLS (`create_rmusic_cloud_sync`)**:
   - `public.liked_tracks`, `public.playlists`, `public.play_history`, `public.user_state` (menyimpan `settings`, `saved_albums`, `saved_artists`, `taste_profile`, `last_session`).
   - Semua tabel menggunakan RLS (`(select auth.uid()) = user_id` untuk role `authenticated`; akses `anon` dicabut).
 - **Bidirectional Offline-First Sync**:
-  - `src/lib/cloudSync.ts` + `library.mergeCloudSync()` di `src/library.ts`: sinkronisasi dua arah untuk Liked Songs, Custom Playlists, Play History, Saved Albums/Artists, Settings, dan sesi putar terakhir (`last_session` di-throttle minimal tiap 30 detik atau saat aksi `force`).
+  - src/lib/cloudOutbox.ts menyimpan perubahan lokal per akun, termasuk penghapusan. Saat login, sinkronisasi manual, atau kembali online, src/lib/cloudSync.ts mengirim perubahan tertunda sebelum mengambil koleksi server. Playlist dibedakan berdasarkan ID. Urutan riwayat mengikuti played_at.
+  - Jika dua perangkat mengubah kolom yang sama, perubahan yang terakhir diterima server berlaku. Jangan menghapus penyimpanan aplikasi saat ada perubahan offline.
 - **Yang Sudah Dibuang di Frontend**:
   - `YouTubeAccountModal.svelte` dan `src/lib/youtubeSync.ts` sudah dihapus. *(Catatan: command `yt_*` di `src-tauri/src/lib.rs` masih ada di Rust jika suatu saat ingin dibersihkan).*
 

@@ -1,3 +1,4 @@
+import { accountKey } from './lib/accountScope';
 import type { TrackInfo, AlbumInfo, ArtistInfo } from './types';
 import { loadJSON, saveJSON } from './lib/storage';
 
@@ -70,7 +71,7 @@ const DEFAULT_SETTINGS: AppSettings = {
 };
 
 function loadLibrary(): LibraryStore {
-  const parsed = loadJSON<LibraryStore>(STORAGE_KEY);
+  const parsed = loadJSON<LibraryStore>(accountKey(STORAGE_KEY));
   if (parsed) {
     if (!Array.isArray(parsed.playlists)) {
       parsed.playlists = [];
@@ -114,7 +115,7 @@ function loadLibrary(): LibraryStore {
 }
 
 function saveLibrary(data: LibraryStore) {
-  saveJSON(STORAGE_KEY, data);
+  saveJSON(accountKey(STORAGE_KEY), data);
 }
 
 export const library = {
@@ -138,7 +139,7 @@ export const library = {
     if (Array.isArray(incoming.local_playlists)) {
       for (const incPl of incoming.local_playlists) {
         if (incPl.id === 'favs') continue;
-        const existing = data.playlists.find(p => p.id === incPl.id || p.name.toLowerCase() === incPl.name.toLowerCase());
+        const existing = data.playlists.find(p => p.id === incPl.id);
         if (existing) {
           const exTrackIds = new Set(existing.tracks.map(t => t.id));
           for (const tr of incPl.tracks || []) {
@@ -308,7 +309,7 @@ export const library = {
   importExternalPlaylist(name: string, tracks: TrackInfo[], externalId?: string): LocalPlaylist {
     const data = loadLibrary();
     const plId = externalId ? `yt_${externalId}` : 'pl_' + Date.now().toString(36);
-    let existing = data.playlists.find(p => p.id === plId || p.name === name);
+    let existing = data.playlists.find(p => p.id === plId);
     if (existing) {
       for (const t of tracks) {
         if (!existing.tracks.some(et => et.id === t.id)) {
@@ -328,78 +329,19 @@ export const library = {
     saveLibrary(data);
     return newPl;
   },
-  mergeCloudSync(payload: {
-    history?: TrackInfo[];
-    liked_tracks?: TrackInfo[];
-    playlists?: LocalPlaylist[];
-    saved_albums?: AlbumInfo[];
-    saved_artists?: ArtistInfo[];
-  }) {
+  // Called only after all local changes have been acknowledged by the server.
+  applyCloudSnapshot(snapshot: Pick<LibraryStore, 'liked_tracks' | 'playlists' | 'recently_played'> &
+    Partial<Pick<LibraryStore, 'saved_albums' | 'saved_artists'>>) {
     const data = loadLibrary();
-    if (payload.history && payload.history.length > 0) {
-      const existingIds = new Set(data.recently_played.map(t => t.id));
-      for (const t of payload.history) {
-        if (t?.id && !existingIds.has(t.id)) {
-          data.recently_played.push(t);
-          existingIds.add(t.id);
-        }
-      }
-      data.recently_played = data.recently_played.slice(0, 50);
-    }
-    if (payload.liked_tracks && payload.liked_tracks.length > 0) {
-      const existingLiked = new Set(data.liked_tracks.map(t => t.id));
-      for (const t of payload.liked_tracks) {
-        if (t?.id && !existingLiked.has(t.id)) {
-          data.liked_tracks.push(t);
-          existingLiked.add(t.id);
-        }
-      }
-      const favPl = data.playlists.find(p => p.id === 'favs');
-      if (favPl) {
-        favPl.tracks = [...data.liked_tracks];
-      }
-    }
-    if (payload.playlists && payload.playlists.length > 0) {
-      for (const cloudPl of payload.playlists) {
-        if (!cloudPl?.id || cloudPl.id === 'favs') continue;
-        const existing = data.playlists.find(p => p.id === cloudPl.id || p.name === cloudPl.name);
-        if (existing) {
-          for (const t of cloudPl.tracks || []) {
-            if (t?.id && !existing.tracks.some(et => et.id === t.id)) {
-              existing.tracks.push(t);
-            }
-          }
-        } else {
-          data.playlists.push({
-            id: cloudPl.id,
-            name: cloudPl.name,
-            description: cloudPl.description,
-            created_at: cloudPl.created_at || Date.now(),
-            tracks: cloudPl.tracks || []
-          });
-        }
-      }
-    }
-    if (payload.saved_albums && payload.saved_albums.length > 0) {
-      if (!Array.isArray(data.saved_albums)) data.saved_albums = [];
-      const existingAlbumIds = new Set(data.saved_albums.map(a => a.id));
-      for (const a of payload.saved_albums) {
-        if (a?.id && !existingAlbumIds.has(a.id)) {
-          data.saved_albums.push(a);
-          existingAlbumIds.add(a.id);
-        }
-      }
-    }
-    if (payload.saved_artists && payload.saved_artists.length > 0) {
-      if (!Array.isArray(data.saved_artists)) data.saved_artists = [];
-      const existingArtistIds = new Set(data.saved_artists.map(a => a.id));
-      for (const a of payload.saved_artists) {
-        if (a?.id && !existingArtistIds.has(a.id)) {
-          data.saved_artists.push(a);
-          existingArtistIds.add(a.id);
-        }
-      }
-    }
+    const favs = data.playlists.find(p => p.id === 'favs') ??
+      { id: 'favs', name: 'Favorit Saya', created_at: Date.now(), tracks: [] };
+    data.liked_tracks = snapshot.liked_tracks;
+    data.playlists = [{ ...favs, tracks: [...data.liked_tracks] },
+      ...snapshot.playlists.filter(p => p.id !== 'favs')];
+    const local = data.recently_played.filter(t => t.id.startsWith('local_'));
+    data.recently_played = [...snapshot.recently_played, ...local].slice(0, 50);
+    if (snapshot.saved_albums) data.saved_albums = snapshot.saved_albums;
+    if (snapshot.saved_artists) data.saved_artists = snapshot.saved_artists;
     saveLibrary(data);
     return data;
   }

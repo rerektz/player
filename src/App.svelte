@@ -1,4 +1,6 @@
 <script lang="ts">
+  import { accountKey, accountRevision } from './lib/accountScope';
+  import { drain } from './lib/cloudOutbox';
   import { onMount } from 'svelte';
   import { invoke } from '@tauri-apps/api/core';
   import { listen } from '@tauri-apps/api/event';
@@ -28,10 +30,10 @@
   import Icon from './components/Icon.svelte';
   import ErrorBoundary from './components/ErrorBoundary.svelte';
   import { loadJSON, saveJSON, loadString, saveString, removeKey } from './lib/storage';
-  import { errorMessage, humanizeError, withRetry } from './lib/errors';
+  import { openTrack, prefetchNextTrack, radioForTrack } from './lib/playback';
+  import { errorMessage, humanizeError } from './lib/errors';
   import { checkForUpdates, type UpdateInfo } from './lib/updater';
   import {
-    getCloudAccount,
     onCloudAuthChange,
     syncCloudLibrary,
     syncLikeToCloud,
@@ -315,15 +317,15 @@
     if (!term.trim()) return;
     const filtered = recentSearches.filter(s => s.toLowerCase() !== term.toLowerCase());
     recentSearches = [term.trim(), ...filtered].slice(0, 8);
-    saveJSON(RECENT_SEARCHES_KEY, recentSearches);
+    saveJSON(accountKey(RECENT_SEARCHES_KEY), recentSearches);
   }
   function clearRecentSearches() {
     recentSearches = [];
-    removeKey(RECENT_SEARCHES_KEY);
+    removeKey(accountKey(RECENT_SEARCHES_KEY));
   }
   function removeRecentSearch(term: string) {
     recentSearches = recentSearches.filter(s => s !== term);
-    saveJSON(RECENT_SEARCHES_KEY, recentSearches);
+    saveJSON(accountKey(RECENT_SEARCHES_KEY), recentSearches);
   }
   let createPlaylistInput = $state('');
   let ytImportUrl = $state('');
@@ -387,17 +389,17 @@
     return Array.isArray(list) ? list.filter(isPureMusicTrack) : [];
   }
   function getCachedFeed(category: string, region: string = 'ID'): HomeFeedData | null {
-    const parsed = loadJSON<HomeFeedData>(`${CACHE_HOME_KEY}${region}_${category}`);
+    const parsed = loadJSON<HomeFeedData>(accountKey(`${CACHE_HOME_KEY}${region}_${category}`));
     if (parsed && Array.isArray(parsed.shelves) && parsed.shelves.length > 0) return parsed;
     return null;
   }
   function saveCachedFeed(category: string, data: HomeFeedData, region: string = 'ID') {
     if (data && ((data.shelves && data.shelves.length > 0) || (data.tracks && data.tracks.length > 0))) {
-      saveJSON(`${CACHE_HOME_KEY}${region}_${category}`, data);
+      saveJSON(accountKey(`${CACHE_HOME_KEY}${region}_${category}`), data);
     }
   }
 
-  const initialFeed = getCachedFeed('all', savedInitRegion) || {
+  const initialFeed: HomeFeedData = {
     shelves: [],
     tracks: [],
     albums: [],
@@ -538,6 +540,7 @@
   let playRequestId = 0;
   let playAbortController: AbortController | null = null;
   let isTogglingPlay = false;
+  let toggleGeneration = 0;
   const myConnectDevice = getMyDeviceInfo();
   let connectDevices = $state<ConnectDevice[]>([]);
   let connectStatus = $state<ConnectStatus>('disconnected');
@@ -557,11 +560,11 @@
   const CHECKPOINT_TTL_MS = 4 * 60 * 60 * 1000;
 
   function saveQueue() {
-    saveJSON(QUEUE_STORAGE_KEY, { tracks: tracks.slice(0, 100), queueIndex });
+    saveJSON(accountKey(QUEUE_STORAGE_KEY), { tracks: tracks.slice(0, 100), queueIndex });
   }
 
   function restoreQueue() {
-    const data = loadJSON<{ tracks?: TrackInfo[]; queueIndex?: number }>(QUEUE_STORAGE_KEY);
+    const data = loadJSON<{ tracks?: TrackInfo[]; queueIndex?: number }>(accountKey(QUEUE_STORAGE_KEY));
     const cleanList = sanitizeTrackList(data?.tracks || []);
     if (cleanList.length) {
       tracks = cleanList;
@@ -587,10 +590,12 @@
       volume,
       ts: now
     };
-    saveJSON(SESSION_STORAGE_KEY, sessionPayload);
-    if (isYtLoggedIn && (force || now - lastCloudSessionSyncMs >= 30_000)) {
+    saveJSON(accountKey(SESSION_STORAGE_KEY), sessionPayload);
+    if (isYtLoggedIn && !currentTrack.id.startsWith('local_') && (force || now - lastCloudSessionSyncMs >= 30_000)) {
       lastCloudSessionSyncMs = now;
-      syncUserStateToCloud({ last_session: sessionPayload });
+      syncUserStateToCloud({ last_session: {
+        ...sessionPayload, tracks: sessionPayload.tracks.filter(t => !t.id.startsWith('local_'))
+      } });
     }
   }
 
@@ -605,7 +610,7 @@
       repeatMode?: 'off' | 'all' | 'one';
       volume?: number;
       ts?: number;
-    }>(SESSION_STORAGE_KEY);
+    }>(accountKey(SESSION_STORAGE_KEY));
     // Only restore recent checkpoints to avoid resuming a session that was left idle long ago.
     if (!data?.currentTrack || !isPureMusicTrack(data.currentTrack)) return;
     if (data.ts && (Date.now() - data.ts) > CHECKPOINT_TTL_MS) return;
@@ -630,33 +635,13 @@
     // When user presses play, togglePlay()'s existing "!currentStream" block starts + seeks to positionSecs.
   }
 
+  let queueUpdate = Promise.resolve();
   function syncRustQueue() {
     saveQueue();
-    if (tracks.length > 0) {
-      invoke('set_queue', { videoIds: tracks.map(t => t.id) }).catch(() => {});
-      if (currentTrack?.id) {
-        invoke('queue_mark_current', { videoId: currentTrack.id }).catch(() => {});
-      }
-    }
-  }
-
-  function prefetchNextTrack(nextTrack: TrackInfo, _nextIdx: number) {
-    if (!nextTrack || !nextTrack.id) return;
-    // Do NOT overwrite Rust's full queue with a truncated slice — that wiped repeat mode and current index.
-    // 1. Pre-fetch stream URL and pre-buffer next audio chunk (0s delay transition)
-    invoke('prefetch_track', { videoId: nextTrack.id }).catch(() => {});
-    // 3. Preload lyrics in background
-    invoke<TrackLyrics>('fetch_track_lyrics', {
-      videoId: nextTrack.id,
-      title: nextTrack.title,
-      artist: nextTrack.artist,
-      durationSecs: nextTrack.duration_secs || 0
-    }).catch(() => {});
-    // 4. Preload thumbnail into browser image cache
-    if (nextTrack.thumbnail_url) {
-      const img = new Image();
-      img.src = nextTrack.thumbnail_url;
-    }
+    const videoIds = tracks.map(t => t.id);
+    const currentIndex = queueIndex >= 0 && videoIds[queueIndex] === currentTrack?.id ? queueIndex : null;
+    queueUpdate = queueUpdate.then(() => invoke<void>('set_queue', { videoIds, currentIndex }))
+      .catch(err => console.warn('Gagal memperbarui antrean', err));
   }
 
   let savedAlbums = $state<AlbumInfo[]>([]);
@@ -968,6 +953,8 @@
       tasteVersion++;
       library.recordRecentlyPlayed(t);
       realRecentlyPlayed = library.getRecentlyPlayed();
+      syncHistoryToCloud(t);
+      syncNativeMediaSession(t, true, durationSecs, 0);
       showToast(`Playing local: ${dt.title}`);
     } catch (err: any) {
       errorMsg = humanizeError(err).detail;
@@ -1057,6 +1044,8 @@
   }
 
   async function playLocalTrack(track: ScannedAudioTrack) {
+    const reqId = ++playRequestId;
+    playAbortController?.abort();
     const t: TrackInfo = {
       id: `local_${track.file_path}`,
       title: track.title,
@@ -1081,6 +1070,7 @@
         album: track.album || null,
         durationSecs: track.duration_secs || null,
       });
+      if (reqId !== playRequestId) return;
       currentStream = stream;
       if (stream.duration_secs > 0) durationSecs = stream.duration_secs;
       isPlaying = true;
@@ -1324,7 +1314,7 @@
       : favoriteTracks.filter(t => t.id !== track.id);
     showToast(liked ? `"${track.title}" liked` : `"${track.title}" unliked`);
 
-    setTimeout(() => {
+    {
       library.toggleLike(track);
       const updated = library.get();
       localPlaylists = updated.playlists || localPlaylists;
@@ -1348,7 +1338,7 @@
       if (isYtLoggedIn) {
         syncLikeToCloud(track, liked);
       }
-    }, 0);
+    }
   }
 
   function openAddToPlaylist(track: TrackInfo, e?: Event) {
@@ -1371,7 +1361,7 @@
 
       if (isYtLoggedIn) {
         const updatedPl = library.get().playlists.find(p => p.id === plId);
-        if (updatedPl) syncPlaylistToCloud(updatedPl);
+        if (updatedPl) syncPlaylistToCloud(updatedPl, 'tracks');
       }
     }
   }
@@ -1463,6 +1453,7 @@
   }
 
   async function importYouTubePlaylist(inputUrl?: string) {
+    const scope = accountRevision();
     const urlOrId = inputUrl?.trim() || ytImportUrl.trim();
     if (!urlOrId) return;
     showImportYtModal = false;
@@ -1473,13 +1464,14 @@
       showToast('Fetching Spotify playlist...');
       try {
         const spInfo = await invoke<{ id: string; title: string; cover_url?: string; tracks: Array<{ title: string; artist: string; duration_ms?: number }> }>('fetch_spotify_playlist', { urlOrId });
+        if (scope !== accountRevision()) return;
         if (!spInfo || !spInfo.tracks || spInfo.tracks.length === 0) {
           showToast('No tracks found in this Spotify playlist');
           return;
         }
 
         showToast(`Found ${spInfo.tracks.length} tracks in "${spInfo.title}". Matching audio...`);
-        const newPl = library.createPlaylist(spInfo.title);
+        const matched: TrackInfo[] = [];
         let importedCount = 0;
 
         // Match tracks in batches of 4
@@ -1489,8 +1481,9 @@
             try {
               const query = `${st.title} ${st.artist}`.trim();
               const searchRes = await invoke<TrackInfo[]>('search_tracks', { query });
+              if (scope !== accountRevision()) return;
               if (searchRes && searchRes.length > 0) {
-                library.addToPlaylist(newPl.id, searchRes[0]);
+                matched.push(searchRes[0]);
                 importedCount++;
               }
             } catch (err) {
@@ -1499,6 +1492,8 @@
           }));
         }
 
+        if (scope !== accountRevision()) return;
+        const newPl = library.importExternalPlaylist(spInfo.title, matched);
         refreshLibrary();
         showToast(`Imported ${importedCount}/${spInfo.tracks.length} Spotify tracks into "${spInfo.title}"`);
 
@@ -1525,10 +1520,9 @@
       }
       const collection = await invoke<CollectionDetail>('get_album_or_playlist', { id: plId, collectionType: 'playlist' });
       if (collection && collection.tracks && collection.tracks.length > 0) {
-        const pl = library.createPlaylist(collection.title || `Imported YT Playlist`);
-        for (const t of collection.tracks) {
-          library.addToPlaylist(pl.id, t);
-        }
+        if (scope !== accountRevision()) return;
+        const pl = library.importExternalPlaylist(collection.title || 'Imported YT Playlist', collection.tracks);
+        syncPlaylistToCloud(pl);
         refreshLibrary();
         showToast(`Imported "${collection.title}" (${collection.tracks.length} tracks)!`);
         openLocalPlaylist(pl);
@@ -1544,6 +1538,7 @@
   function handleUpdateSettings(newSt: AppSettings) {
     const regionChanged = (newSt.music_region || 'ID') !== (appSettings.music_region || 'ID');
     appSettings = newSt;
+    if (isYtLoggedIn) syncUserStateToCloud({ settings: newSt });
     saveString('rmusic_saved_region', newSt.music_region || 'ID');
     if (regionChanged) {
       homeCurator.clearRegionCaches();
@@ -1784,43 +1779,25 @@
     } else {
       tracks = [track];
       queueIndex = 0;
-      selectTrack(0);
-      // Automatically generate endless radio queue in background with fallback
-      invoke<TrackInfo[]>('fetch_radio', { videoId: track.id }).then(radio => {
-        if (radio && radio.length > 0) {
-          const newOnes = radio.filter(r => !tracks.some(t => t.id === r.id));
-          if (newOnes.length > 0) {
-            tracks = [...tracks, ...newOnes];
-            syncRustQueue();
-            return;
-          }
-        }
-        invoke<TrackInfo[]>('search_tracks', { query: track.artist }).then(res => {
-          if (res && res.length > 0) {
-            const newOnes = res.filter(r => !tracks.some(t => t.id === r.id));
-            if (newOnes.length > 0) {
-              tracks = [...tracks, ...newOnes];
-              syncRustQueue();
-            }
-          }
-        }).catch(() => {});
-      }).catch(() => {
-        invoke<TrackInfo[]>('search_tracks', { query: track.artist }).then(res => {
-          if (res && res.length > 0) {
-            const newOnes = res.filter(r => !tracks.some(t => t.id === r.id));
-            if (newOnes.length > 0) {
-              tracks = [...tracks, ...newOnes];
-              syncRustQueue();
-            }
-          }
-        }).catch(() => {});
-      });
+      const started = selectTrack(0);
+      const request = playRequestId;
+      await started;
+      if (request !== playRequestId || !currentStream || remoteTargetDeviceId) return;
+      // Let audio start before spending bandwidth on recommendations.
+      const radio = await radioForTrack(track, () => request === playRequestId);
+      if (request !== playRequestId) return;
+      const additions = radio.filter(r => !tracks.some(t => t.id === r.id));
+      if (additions.length) {
+        tracks = [...tracks, ...additions];
+        syncRustQueue();
+      }
     }
   }
 
   let playsSinceHomeRefresh = $state(0);
 
   async function selectHomeFilter(f: string, forceRefresh: boolean = false) {
+    const scope = accountRevision();
     const currentReg = appSettings.music_region || 'ID';
     const isForce = forceRefresh || (currentHomeFilter === f && homeFeed.shelves.length > 0);
     currentHomeFilter = f;
@@ -1854,12 +1831,14 @@
       } else {
         fresh = await invoke<HomeFeedData>('get_category_feed', { category: f, recentArtists, region: currentReg });
       }
+      if (scope !== accountRevision() || currentHomeFilter !== f) return;
       if (fresh && ((fresh.shelves && fresh.shelves.length > 0) || (fresh.tracks && fresh.tracks.length > 0))) {
         homeFeed = fresh;
         saveCachedFeed(f, fresh, currentReg);
       } else if (!cached && f !== 'all') {
         try {
           const fallbackTracks = await invoke<TrackInfo[]>('search_tracks', { query: f });
+          if (scope !== accountRevision()) return;
           if (fallbackTracks && fallbackTracks.length > 0) {
             homeFeed = {
               shelves: [{
@@ -1884,11 +1863,11 @@
       if (f === 'for_you' || f === 'all') {
         const knownHistory = [...realRecentlyPlayed, ...favoriteTracks];
         homeCurator.generateDailyMixes(invoke, knownHistory, isForce, currentReg).then(mixes => {
-          dailyMixes = mixes;
+          if (scope === accountRevision()) dailyMixes = mixes;
         }).catch(() => {});
 
         homeCurator.generateTopPicks(invoke, favoriteTracks, realRecentlyPlayed, isForce, currentReg).then(picks => {
-          topPicksCurated = picks;
+          if (scope === accountRevision()) topPicksCurated = picks;
         }).catch(() => {});
 
         Promise.all([
@@ -1908,7 +1887,7 @@
           if (animeShelf && !combined.some(c => c.id === animeShelf.id)) {
             combined.push(animeShelf);
           }
-          personalizedShelves = combined;
+          if (scope === accountRevision()) personalizedShelves = combined;
         });
       }
     } catch (e) {
@@ -2054,20 +2033,9 @@
     }
 
     // Start play_track directly without a competing duplicate pre_resolve_stream request.
-    const streamPromise = withRetry<ResolvedStream>(
-      () => invoke<ResolvedStream>('play_track', { videoId: selected.id }),
-      {
-        attempts: 3,
-        baseDelayMs: 500,
-        signal: controller.signal,
-        shouldRetry: (err) => reqId === playRequestId && humanizeError(err).recoverable,
-        onRetry: (err, attempt) => {
-          if (reqId !== playRequestId) return;
-          console.warn(`[play_track] attempt ${attempt} failed, retrying...`, err);
-          showToast(`Retrying (${attempt}/3)...`);
-        }
-      }
-    );
+    const streamPromise = openTrack(selected.id, controller.signal, () => {
+      if (reqId === playRequestId) showToast('Mencoba memutar ulang...');
+    });
 
     // Sync full playlist order once (preserves repeat mode and keeps track positions intact).
     syncRustQueue();
@@ -2093,8 +2061,6 @@
       setCustomAccent(appSettings.accent_preset);
     }
 
-    loadLyrics(selected);
-
     try {
       const stream = await streamPromise;
       if (reqId !== playRequestId) return;
@@ -2103,6 +2069,7 @@
       isPlaying = true;
       applyFadeIn(volume, appSettings.crossfade_seconds);
       syncNativeMediaSession(selected, true, durationSecs, 0);
+      loadLyrics(selected);
       tasteProfile.recordPlayStart(selected);
       tasteVersion++;
       library.recordRecentlyPlayed(selected);
@@ -2114,10 +2081,12 @@
     } catch (err: any) {
       if (reqId !== playRequestId) return;
       console.error('[play_track]', err);
+      invoke('stop').catch(e => console.warn('Gagal membersihkan stream', e));
       const he = humanizeError(err, 'playing track');
       errorMsg = he.detail;
       showToast(he.message);
       isPlaying = false;
+      syncNativeMediaSession(selected, false, durationSecs, 0);
     } finally {
       if (reqId === playRequestId) {
         isBuffering = false;
@@ -2149,7 +2118,8 @@
     }
 
     isTogglingPlay = true;
-    let restartTrack = false;
+    const toggleId = ++toggleGeneration;
+    const toggledRequest = playRequestId;
     try {
       // If session was restored on startup and stream hasn't been opened yet, start and seek to saved position
       if (!currentStream) {
@@ -2162,17 +2132,23 @@
           const stream = await invoke<ResolvedStream>('play_track', { videoId: currentTrack.id });
           if (reqId !== playRequestId) return;
           currentStream = stream;
+          lastEndedTrackId = null;
           if (stream.duration_secs > 0) durationSecs = stream.duration_secs;
           if (resumePos > 2 && resumePos < (durationSecs || 99999) - 2) {
-            await invoke('seek_to', { seconds: resumePos }).catch(() => {});
+            await invoke('seek_to', { seconds: resumePos });
+            if (reqId !== playRequestId) return;
             positionSecs = resumePos;
           }
           isPlaying = true;
+          applyFadeIn(volume, appSettings.crossfade_seconds);
           syncNativeMediaSession(currentTrack, true, durationSecs, positionSecs);
         } catch (err: any) {
           if (reqId !== playRequestId) return;
           errorMsg = humanizeError(err, 'melanjutkan pemutaran').detail;
+          currentStream = null;
           isPlaying = false;
+          invoke('stop').catch(e => console.warn('Gagal membersihkan stream', e));
+          syncNativeMediaSession(currentTrack, false, durationSecs, positionSecs);
         } finally {
           if (reqId === playRequestId) {
             isBuffering = false;
@@ -2185,28 +2161,27 @@
       isPlaying = !isPlaying;
       try {
         const nowPlaying = await invoke<boolean>('toggle_play_pause');
+        if (toggledRequest !== playRequestId) return;
         if (!prevPlaying && !nowPlaying && currentTrack) {
-          restartTrack = true;
+          currentStream = null;
+        } else {
+          isPlaying = nowPlaying;
+          syncNativeMediaSession(currentTrack, nowPlaying, durationSecs, positionSecs);
+          savePlaybackSession(true);
           return;
         }
-        isPlaying = nowPlaying;
-        syncNativeMediaSession(currentTrack, nowPlaying, durationSecs, positionSecs);
-        savePlaybackSession(true);
-      } catch (err: any) {
+      } catch (err) {
+        if (toggledRequest !== playRequestId) return;
         isPlaying = prevPlaying;
-        if (currentTrack) {
-          restartTrack = true;
-          return;
-        }
         errorMsg = humanizeError(err, 'mengubah status pemutaran').detail;
+        if (prevPlaying || !currentTrack) return;
+        currentStream = null;
       }
     } finally {
-      isTogglingPlay = false;
+      if (toggleId === toggleGeneration) isTogglingPlay = false;
     }
-
-    if (restartTrack && queueIndex >= 0 && queueIndex < tracks.length) {
-      await selectTrack(queueIndex, undefined, true);
-    }
+    // Reopen from the checkpoint when a dead sink cannot resume.
+    if (currentTrack && !currentStream) await togglePlay();
   }
 
   let isCrossfading = false;
@@ -2430,6 +2405,7 @@
     const ct = currentTrack?.id;
     if (!ct) return null;
     try {
+      await queueUpdate;
       const videoId = await invoke<string | null>('queue_next', { currentVideoId: ct });
       if (videoId == null) return null;
       // Prefer the immediate next slot when the playlist contains duplicate track IDs.
@@ -2460,9 +2436,11 @@
       selectTrack(nextIdx);
       return;
     }
+    const endedRequest = playRequestId;
     const target = await coreNextIndex();
+    if (endedRequest !== playRequestId) return;
     if (target != null) {
-      selectTrack(target);
+      selectTrack(target, undefined, true);
       return;
     }
     // Core says clean end (repeat off, nothing after). If radio/infinity is on,
@@ -2470,6 +2448,7 @@
     if (currentTrack) {
       try {
         const newOnes = await smartQueueManager.getNextMultiSeedRadio(invoke, currentTrack, tracks);
+        if (endedRequest !== playRequestId) return;
         if (newOnes.length > 0) {
           const oldLen = tracks.length;
           tracks = [...tracks, ...newOnes];
@@ -2601,9 +2580,11 @@
     // Natural-end transition is owned by the core queue (duplicate-aware,
     // repeat-aware). Core already wrapped repeat-all; it returns None only when
     // the queue truly ends (repeat off).
+    const endedRequest = playRequestId;
     const target = await coreNextIndex();
+    if (endedRequest !== playRequestId) return;
     if (target != null) {
-      selectTrack(target);
+      selectTrack(target, undefined, true);
       return;
     }
     // Queue is exhausted and repeat is off. Extend via radio only when the user
@@ -2612,6 +2593,7 @@
       isLoadingRadio = true;
       try {
         const newOnes = await smartQueueManager.getNextMultiSeedRadio(invoke, currentTrack, tracks);
+        if (endedRequest !== playRequestId) return;
         if (newOnes.length > 0) {
           tracks = [...tracks, ...newOnes];
           queueIndex++;
@@ -2621,7 +2603,7 @@
           resetPlaybackEnd();
         }
       } catch {
-        resetPlaybackEnd();
+        if (endedRequest === playRequestId) resetPlaybackEnd();
       } finally {
         isLoadingRadio = false;
       }
@@ -2824,10 +2806,7 @@
     if (typeof localStorage !== 'undefined' && !localStorage.getItem('rmusic_onboarded')) {
       showOnboarding = true;
     }
-    restoreQueue();
-    restorePlaybackSession();
-    refreshLibrary();
-    loadHomeFeed();
+    // Restore only after Supabase identifies which local profile to read.
 
     // Handoff: listen on the shared broadcast topic for "continue here?" prompts.
     const acceptHandoff = (p: HandoffPayload) => {
@@ -2917,8 +2896,58 @@
       }
     }
 
+    let profile: string | null | undefined;
     function applyCloudAccountState(acc: { loggedIn: boolean; userId: string | null; username: string | null }) {
+      if (profile === acc.userId) return;
+      const switching = profile !== undefined;
+      profile = acc.userId;
+      if (switching) {
+        playRequestId++;
+        playAbortController?.abort();
+        resetPlaybackEnd();
+        currentTrack = null;
+        currentStream = null;
+        tracks = [];
+        queueIndex = -1;
+        repeatMode = 'off';
+        shuffleMode = 'off';
+        smartQueueManager.resetSession();
+        topPicksCurated = [];
+        dailyMixes = [];
+        durationSecs = 0;
+        isBuffering = false;
+        isLiked = false;
+        viewingLocalPlaylist = null;
+        selectedTrackForModal = null;
+        personalizedShelves = [];
+        remoteTargetDeviceId = null;
+        disconnectRealtime();
+      }
+      homeFeed = { shelves: [], tracks: [], albums: [], artists: [], playlists: [] };
+      homeCurator.reloadProfile(appSettings.music_region || 'ID');
+      tasteProfile.reload();
+      tasteVersion++;
+      settings = library.getSettings();
+      recentSearches = loadJSON<string[]>(accountKey(RECENT_SEARCHES_KEY)) ?? [];
+      restoreQueue();
+      restorePlaybackSession();
+      invoke('set_queue_repeat', { mode: repeatMode }).catch(err => console.warn('Gagal memulihkan mode ulang', err));
+      refreshLibrary();
+      loadHomeFeed();
       isYtLoggedIn = acc.loggedIn;
+      if (acc.userId) {
+        const scope = accountRevision();
+        // Avoid calling Supabase inside its own auth callback.
+        setTimeout(() => {
+          if (scope !== accountRevision()) return;
+          syncCloudLibrary((state: CloudUserStatePayload) => {
+            if (state.settings && typeof state.settings === 'object') {
+              appSettings = { ...appSettings, ...(state.settings as Partial<AppSettings>) };
+              onNetConnChange();
+            }
+          }).then(refreshLibrary).catch(e => console.warn('Sinkronisasi awal tertunda', e));
+        }, 0);
+      }
       deviceSyncMgr.setHandoffScope(acc.loggedIn && acc.userId ? acc.userId : null);
       ytAccountInfo = acc.loggedIn
         ? { name: acc.username, email: acc.username ? `@${acc.username}` : 'Cloud Sync Aktif', avatar: null }
@@ -2968,7 +2997,6 @@
         remoteTargetDeviceId = null;
       }
     }
-    getCloudAccount().then(applyCloudAccountState).catch(() => {});
     const unsubCloudAuth = onCloudAuthChange((acc) => {
       applyCloudAccountState(acc);
     });
@@ -3032,7 +3060,7 @@
     window.addEventListener('keydown', unlockSilentAudio, { passive: true });
 
     // Register Windows SMTC & Web MediaSession action handlers (Taskbar Thumbnail Prev/Play/Pause/Next buttons)
-    if (typeof navigator !== 'undefined' && 'mediaSession' in navigator) {
+    if (!window.AndroidMediaBridge && typeof navigator !== 'undefined' && 'mediaSession' in navigator) {
       try {
         navigator.mediaSession.setActionHandler('play', () => { if (!isPlaying) togglePlay(); });
         navigator.mediaSession.setActionHandler('pause', () => { if (isPlaying) togglePlay(); });
@@ -3051,9 +3079,35 @@
       } catch {}
     }
 
+    // A focus loss or unplug can arrive while the decoder is opening.
+    // Cancel that request without losing the position needed on focus gain.
+    let pendingStop: Promise<void> | null = null;
+    let nativeIntent = 0;
     window.__handleMediaKey = (action: string, arg?: number) => {
+      if (action === 'pause' && !remoteTargetDeviceId && currentTrack &&
+          (isBuffering || playerPhase === 'error')) {
+        nativeIntent++;
+        toggleGeneration++;
+        isTogglingPlay = false;
+        playRequestId++;
+        playAbortController?.abort();
+        currentStream = null;
+        isBuffering = false;
+        isPlaying = false;
+        playerPhase = 'paused';
+        syncNativeMediaSession(currentTrack, false, durationSecs, positionSecs);
+        savePlaybackSession(true);
+        pendingStop = invoke<void>('stop').catch(err => console.warn('Gagal menghentikan stream', err));
+        return;
+      }
+      const intent = ++nativeIntent;
       if (action === 'play') {
-        if (!isPlaying) togglePlay();
+        const request = playRequestId;
+        const stopped = pendingStop;
+        pendingStop = null;
+        void Promise.resolve(stopped).then(() => {
+          if (intent === nativeIntent && request === playRequestId && !isPlaying) void togglePlay();
+        });
       } else if (action === 'pause') {
         if (isPlaying) togglePlay();
       } else if (action === 'next') {
@@ -3222,19 +3276,6 @@
       }
     } catch {}
 
-    // Lazy-murni: modal code-split dimuat saat dibuka, bukan di-preload saat startup.
-    // (preload 1200ms Settings/AudioFx/Stats pernah bikin play pertama molor — lihat HANDOFF G.)
-    invoke('sync_player_settings', { audioQuality: settings.audioQuality }).catch(() => {});
-    if (isYtLoggedIn) {
-      syncCloudLibrary((cloudState: CloudUserStatePayload) => {
-        if (cloudState.settings && typeof cloudState.settings === 'object') {
-          appSettings = { ...appSettings, ...(cloudState.settings as Partial<AppSettings>) };
-        }
-      }).then(() => {
-        refreshLibrary();
-      }).catch(() => {});
-    }
-
     const handleResize = () => {
       if (isMiniPiP) {
         isMobile = false;
@@ -3251,7 +3292,7 @@
     const onOnline = () => {
       isOnline = true;
       if (isYtLoggedIn) {
-        flushCloudSyncIfDirty().catch(() => {});
+        flushCloudSyncIfDirty().then(refreshLibrary).catch(e => console.warn('Sinkronisasi tertunda', e));
         if (connectStatus === 'connected') requestDeviceDiscovery();
         else reconnectRealtime();
       }
@@ -3263,7 +3304,8 @@
     const unlistenState = listen<PlayerStateUpdate>('player://state-update', (event) => {
       if (remoteTargetDeviceId) return;
       const u = event.payload;
-      if (isBuffering && currentTrack && u.track_id && u.track_id !== currentTrack.id) {
+      if (!currentStream && (isBuffering || playerPhase === 'paused')) return;
+      if (currentTrack && u.track_id && u.track_id !== currentTrack.id && u.track_id !== currentStream?.video_id) {
         return;
       }
       const wasPlaying = isPlaying;
@@ -3280,6 +3322,7 @@
       isPlaying = u.is_playing;
       isBuffering = u.is_buffering;
       if (u.player_state) playerPhase = u.player_state;
+      if (u.is_playing && errorMsg === lastPlaybackError) errorMsg = null;
       lastPlaybackError = u.last_error ?? null;
       if (u.last_error && u.player_state === 'error') {
         errorMsg = u.last_error;
@@ -3308,7 +3351,7 @@
           const ratio = positionSecs / durationSecs;
           if (ratio >= 0.70 || remaining <= 35) {
             prefetchedTrackId = nextTrack.id;
-            prefetchNextTrack(nextTrack, nextIdx);
+            prefetchNextTrack(nextTrack);
           }
         }
       }
@@ -3390,10 +3433,12 @@
 
     const unlistenRecoveryExhausted = listen<string>('player://recovery-exhausted', (event) => {
       const failedTrackId = event.payload;
-      if (currentTrack && currentTrack.id === failedTrackId && lastEndedTrackId !== failedTrackId) {
+      if (currentStream && currentTrack && currentTrack.id === failedTrackId && lastEndedTrackId !== failedTrackId) {
         lastEndedTrackId = failedTrackId;
-        showToast('Stream terputus, lanjut ke lagu berikutnya');
-        handleNext();
+        currentStream = null;
+        isBuffering = isPlaying = false;
+        syncNativeMediaSession(currentTrack, false, durationSecs, positionSecs);
+        showToast('Stream terputus. Tekan Play untuk melanjutkan.');
       }
     });
 
@@ -3485,6 +3530,8 @@
         }}
         onDropTrackToPlaylist={(playlistId, track) => {
           library.addToPlaylist(playlistId, track);
+          const updated = library.get().playlists.find(p => p.id === playlistId);
+          if (updated) syncPlaylistToCloud(updated, 'tracks');
           tasteProfile.recordTrackEvent(track, 'explicit_playlist');
           refreshLibrary();
           const plName = localPlaylists.find(p => p.id === playlistId)?.name || 'Playlist';
@@ -3699,7 +3746,7 @@
                 invoke('rename_playlist', { playlistId: id, name: newName, description: null }).catch(() => {});
                 if (isYtLoggedIn) {
                   const updatedPl = library.get().playlists.find(p => p.id === id);
-                  if (updatedPl) syncPlaylistToCloud(updatedPl);
+                  if (updatedPl) syncPlaylistToCloud(updatedPl, 'name');
                 }
                 refreshLibrary();
               }}
@@ -3707,7 +3754,7 @@
                 library.reorderPlaylistTrack(plId, fromIdx, toIdx);
                 if (isYtLoggedIn) {
                   const updatedPl = library.get().playlists.find(p => p.id === plId);
-                  if (updatedPl) syncPlaylistToCloud(updatedPl);
+                  if (updatedPl) syncPlaylistToCloud(updatedPl, 'tracks');
                 }
                 refreshLibrary();
               }}
@@ -3721,6 +3768,12 @@
                   return;
                 }
                 syncPlaylistToCloud(pl);
+                try {
+                  await drain();
+                } catch (err) {
+                  showToast(errorMessage(err, 'sinkronisasi playlist'));
+                  return;
+                }
                 showToast(`Playlist "${pl.name}" disinkronkan ke RMusic Cloud`);
               }}
               onNavigateToSearch={() => navigateTo('search')}
@@ -4365,7 +4418,12 @@
         localPlaylists={library.get().playlists}
         onClose={() => (showDeviceSyncModal = false)}
         onApplySyncedData={(data) => {
-          library.mergeSyncedData(data);
+          const merged = library.mergeSyncedData(data);
+          for (const t of data.favorite_tracks ?? []) syncLikeToCloud(t, true);
+          for (const p of data.local_playlists ?? []) {
+            const updated = merged.playlists.find(item => item.id === p.id);
+            if (updated) syncPlaylistToCloud(updated);
+          }
           refreshLibrary();
         }}
         onShowToast={showToast}
@@ -4390,12 +4448,6 @@
           if (cloudState?.settings && typeof cloudState.settings === 'object') {
             appSettings = { ...appSettings, ...(cloudState.settings as Partial<AppSettings>) };
           }
-          getCloudAccount().then((acc) => {
-            isYtLoggedIn = acc.loggedIn;
-            ytAccountInfo = acc.loggedIn
-              ? { name: acc.username, email: acc.username ? `@${acc.username}` : 'Cloud Sync Aktif', avatar: null }
-              : {};
-          }).catch(() => {});
           refreshLibrary();
         }}
       />

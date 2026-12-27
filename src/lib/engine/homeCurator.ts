@@ -1,3 +1,4 @@
+import { accountKey, accountRevision } from '../accountScope';
 import type { TrackInfo, HomeShelf, HomeFeedData } from '../../types';
 import { tasteProfile, normalizeArtist, isSameSong, type ArtistAffinity } from './tasteProfile';
 import { loadJSON, saveJSON, removeKey } from '../storage';
@@ -117,7 +118,7 @@ export class HomeCurator {
 
   private loadCache(region: string): void {
     const reg = (region || 'ID').toUpperCase();
-    const key = `${DAILY_MIX_CACHE_PREFIX}${reg}`;
+    const key = accountKey(`${DAILY_MIX_CACHE_PREFIX}${reg}`);
     const parsed = loadJSON<DailyMix[]>(key);
     if (Array.isArray(parsed) && parsed.length > 0) {
       const now = Date.now();
@@ -137,7 +138,7 @@ export class HomeCurator {
 
   private saveCache(region: string, mixes: DailyMix[]): void {
     const reg = (region || 'ID').toUpperCase();
-    saveJSON(`${DAILY_MIX_CACHE_PREFIX}${reg}`, mixes);
+    saveJSON(accountKey(`${DAILY_MIX_CACHE_PREFIX}${reg}`), mixes);
     this.cachedMixes = mixes;
     this.cachedMixRegion = reg;
   }
@@ -151,10 +152,12 @@ export class HomeCurator {
     for (const code of ['ID', 'JP', 'KR', 'US', 'GB', 'GLOBAL']) {
       removeKey(`rmusic_daily_mixes_cache_v2_${code}`);
       removeKey(`rmusic_top_picks_cache_v3_${code}`);
-      removeKey(`${DAILY_MIX_CACHE_PREFIX}${code}`);
-      removeKey(`${TOP_PICKS_CACHE_PREFIX}${code}`);
+      removeKey(accountKey(`${DAILY_MIX_CACHE_PREFIX}${code}`));
+      removeKey(accountKey(`${TOP_PICKS_CACHE_PREFIX}${code}`));
     }
   }
+
+  public reloadProfile(region: string) { this.loadCache(region); }
 
   public getCachedMixes(): DailyMix[] {
     return this.cachedMixes;
@@ -169,6 +172,7 @@ export class HomeCurator {
     forceRefresh: boolean = false,
     region: string = 'ID'
   ): Promise<DailyMix[]> {
+    const scope = accountRevision();
     const reg = (region || 'ID').toUpperCase();
     if (!forceRefresh) {
       if (this.cachedMixRegion !== reg) this.loadCache(reg);
@@ -260,7 +264,7 @@ export class HomeCurator {
           }
         } catch {}
       }
-      if (mixes.length > 0) this.saveCache(reg, mixes);
+      if (mixes.length > 0 && scope === accountRevision()) this.saveCache(reg, mixes);
       return mixes;
     }
 
@@ -371,7 +375,7 @@ export class HomeCurator {
     }
 
     if (mixes.length > 0) {
-      this.saveCache(reg, mixes);
+      if (scope === accountRevision()) this.saveCache(reg, mixes);
     }
 
     return mixes;
@@ -452,7 +456,7 @@ export class HomeCurator {
     region: string = 'ID'
   ): Promise<TrackInfo[]> {
     const reg = (region || 'ID').toUpperCase();
-    const cacheKey = `${TOP_PICKS_CACHE_PREFIX}${reg}`;
+    const cacheKey = accountKey(`${TOP_PICKS_CACHE_PREFIX}${reg}`);
     if (!forceRefresh) {
       const cached = loadJSON<{ ts: number; tracks: TrackInfo[] }>(cacheKey);
       if (cached?.tracks?.length && Date.now() - (cached.ts || 0) < TOP_PICKS_TTL_MS) {

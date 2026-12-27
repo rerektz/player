@@ -91,7 +91,7 @@ struct ProgressiveState {
 }
 
 /// Thread-safe seekable progressive stream buffer: lets Symphonia start decoding Chunk 0 (64 KB)
-/// while 4 demand-first range workers stream remaining chunks centered on the reader's position.
+/// while demand-first range workers stream remaining chunks centered on the reader's position.
 #[derive(Clone)]
 pub struct ProgressiveStreamBuffer {
     inner: Arc<(Mutex<ProgressiveState>, Condvar)>,
@@ -212,6 +212,7 @@ impl Read for ProgressiveReader {
         if out.is_empty() {
             return Ok(0);
         }
+        let deadline = std::time::Instant::now() + Duration::from_secs(15);
         let (lock, cvar) = &*self.buf.inner;
         let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
         loop {
@@ -241,9 +242,9 @@ impl Read for ProgressiveReader {
             // Tell demand-first workers to prioritize this chunk (and forward) on start/seek.
             g.wanted_idx = idx;
             // Fail fast on stalled CDN sockets so recovery kicks in promptly instead of freezing 30s.
-            let (next_g, wait_res) = cvar.wait_timeout(g, Duration::from_secs(15)).unwrap_or_else(|e| e.into_inner());
+            let (next_g, wait_res) = cvar.wait_timeout(g, deadline.saturating_duration_since(std::time::Instant::now())).unwrap_or_else(|e| e.into_inner());
             g = next_g;
-            if wait_res.timed_out() && g.chunks[idx].is_none() && g.failed.is_none() && !g.finished {
+            if (wait_res.timed_out() || std::time::Instant::now() >= deadline) && g.chunks[idx].is_none() && g.failed.is_none() && !g.finished {
                 // Propagate the stall to the buffer state so QueryStatus reports Error,
                 // not an endless "Buffering" lie (C04/C05).
                 drop(g);
@@ -283,36 +284,17 @@ async fn fetch_range_chunk_with_len(
 ) -> Result<(Bytes, Option<u64>)> {
     let range_hdr = format!("bytes={start}-{end}");
     let mut last_err = None;
-    for retry in 0..3 {
-        const IOS_PRODUCER_UA: &str = "com.google.ios.youtubeproducer/0.147.945 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)";
-        let mut resp = client
-            .get(url)
+    const IOS_PRODUCER_UA: &str = "com.google.ios.youtubeproducer/0.147.945 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)";
+    // Leave room for a URL refresh within the decoder's stall deadline.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    for (retry, ua) in [ios_ua, IOS_PRODUCER_UA, default_ua].into_iter().enumerate() {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() { break; }
+        let resp = client.get(url)
             .header("Range", &range_hdr)
-            .header("User-Agent", ios_ua)
-            .timeout(Duration::from_secs(10))
-            .send()
-            .await;
-
-        if resp.as_ref().map_or(true, |r| r.status() == reqwest::StatusCode::FORBIDDEN) {
-            resp = client
-                .get(url)
-                .header("Range", &range_hdr)
-                .header("User-Agent", IOS_PRODUCER_UA)
-                .timeout(Duration::from_secs(10))
-                .send()
-                .await;
-        }
-
-        if resp.as_ref().map_or(true, |r| r.status() == reqwest::StatusCode::FORBIDDEN) {
-            resp = client
-                .get(url)
-                .header("Range", &range_hdr)
-                .header("User-Agent", default_ua)
-                .timeout(Duration::from_secs(10))
-                .send()
-                .await;
-        }
-
+            .header("User-Agent", ua)
+            .timeout(remaining.min(Duration::from_secs(5)))
+            .send().await;
         match resp {
             Ok(r) if r.status() == reqwest::StatusCode::PARTIAL_CONTENT || (start == 0 && r.status().is_success()) => {
                 let total_from_hdr = r
@@ -329,7 +311,18 @@ async fn fetch_range_chunk_with_len(
                     });
                 // Validate the actual byte range we got, AND bound body read time so a
                 // stalled CDN socket after 206 headers never hangs playback forever.
-                let expected = end.saturating_sub(start) + 1;
+                let partial = r.status() == reqwest::StatusCode::PARTIAL_CONTENT;
+                if partial && !r.headers().get("content-range")
+                    .and_then(|h| h.to_str().ok())
+                    .is_some_and(|v| valid_range(v, start, end)) {
+                    return Err(anyhow!("Invalid Content-Range"));
+                }
+                if !partial && total_from_hdr.is_none_or(|n| n > 30 * 1024 * 1024) {
+                    return Err(anyhow!("Unbounded full response to range request"));
+                }
+                let expected = if partial {
+                    total_from_hdr.unwrap_or(u64::MAX).min(end + 1).saturating_sub(start)
+                } else { total_from_hdr.unwrap_or_default() };
                 match tokio::time::timeout(Duration::from_secs(12), r.bytes()).await {
                     Ok(Ok(b)) if !b.is_empty() && b.len() as u64 == expected => return Ok((b, total_from_hdr)),
                     Ok(Ok(b)) if !b.is_empty() => {
@@ -352,6 +345,18 @@ async fn fetch_range_chunk_with_len(
         }
     }
     Err(anyhow!("Chunk {start}-{end} failed: {:?}", last_err))
+}
+
+fn valid_range(header: &str, start: u64, end: u64) -> bool {
+    let Some((range, total)) = header.strip_prefix("bytes ").and_then(|v| v.split_once('/')) else {
+        return false;
+    };
+    let last = match total.parse::<u64>() {
+        Ok(size) if size > start => end.min(size - 1),
+        _ if total == "*" => end,
+        _ => return false,
+    };
+    range == format!("{start}-{last}")
 }
 
 /// Parse the whole-size field from a `Content-Range: bytes X-Y/Z` header.
@@ -773,8 +778,8 @@ impl Preloader {
     ) -> Result<(ProgressiveStreamBuffer, ResolvedStream)> {
         const FIRST_CHUNK_BYTES: u64 = 64 * 1024;
         const FALLBACK_HEAD_BYTES: u64 = 192 * 1024;
-        const SECOND_CHUNK_BYTES: u64 = 256 * 1024;
-        const TAIL_CHUNK_BYTES: u64 = 512 * 1024;
+        const SECOND_CHUNK_BYTES: u64 = 96 * 1024;
+        const TAIL_CHUNK_BYTES: u64 = if cfg!(target_os = "android") { 192 * 1024 } else { 512 * 1024 };
         const MAX_PROGRESSIVE_SIZE: u64 = 30 * 1024 * 1024;
 
         let latency_t0 = std::time::Instant::now();
@@ -813,7 +818,7 @@ impl Preloader {
         latency_log(video_id, "chunk0", latency_t0);
         let url = meta.url.clone();
 
-        let mut total_size = meta.content_length.or(detected_total).unwrap_or(0);
+        let mut total_size = detected_total.or(meta.content_length).unwrap_or(0);
         if total_size == 0 || total_size > MAX_PROGRESSIVE_SIZE {
             return Err(anyhow!("Progressive unavailable for unknown/oversized stream"));
         }
@@ -833,7 +838,7 @@ impl Preloader {
             )
             .await
             {
-                let next_total = meta.content_length.or(ext_total).or(detected_total).unwrap_or(total_size);
+                let next_total = ext_total.or(detected_total).or(meta.content_length).unwrap_or(total_size);
                 // Guard against Range-ignoring servers returning a full body instead of the slice.
                 if !ext.is_empty() && (chunk0.len() as u64).saturating_add(ext.len() as u64) <= next_total {
                     let mut combined = Vec::with_capacity(chunk0.len() + ext.len());
@@ -891,9 +896,9 @@ impl Preloader {
         let expected_itag = meta.itag;
         let expected_len = total_size;
         let client = client.clone();
-        // Demand-first worker pool (inspired by ytm-rs): 4 concurrent workers always grab
+        // Limit Android concurrency to leave bandwidth for the next required range. Workers grab
         // the first missing chunk at or after the reader's current/seeked position.
-        const WORKERS: usize = 4;
+        const WORKERS: usize = if cfg!(target_os = "android") { 2 } else { 4 };
         tokio::spawn(async move {
             let mut handles = Vec::with_capacity(WORKERS);
             let mut failed: Option<String> = None;
@@ -1097,6 +1102,7 @@ pub struct StreamPlayer {
     current_stream: Arc<RwLock<Option<ResolvedStream>>>,
     is_buffering: Arc<AtomicBool>,
     play_generation: Arc<AtomicU64>,
+    ready_generation: Arc<AtomicU64>,
     prefetch_triggered_for: Arc<RwLock<std::collections::HashSet<String>>>,
     active_progressive: Arc<Mutex<Option<ProgressiveStreamBuffer>>>,
     dsp_settings: Arc<Mutex<DspSettings>>,
@@ -1754,6 +1760,7 @@ impl StreamPlayer {
             current_stream: Arc::new(RwLock::new(None)),
             is_buffering: Arc::new(AtomicBool::new(false)),
             play_generation,
+            ready_generation: Arc::new(AtomicU64::new(0)),
             prefetch_triggered_for: Arc::new(RwLock::new(std::collections::HashSet::new())),
             active_progressive: Arc::new(Mutex::new(None)),
             dsp_settings,
@@ -1960,13 +1967,27 @@ impl StreamPlayer {
 
     /// Play a track by `video_id`. Checks for offline downloaded file first for 0ms start, otherwise streams.
     pub async fn play_track(&self, video_id: &str) -> Result<ResolvedStream> {
-        let play_started = std::time::Instant::now();
         let generation = self.play_generation.fetch_add(1, Ordering::SeqCst) + 1;
-        if !self.recovery_active.load(Ordering::SeqCst) {
-            self.recovery_budget
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .remove(video_id);
+        self.recovery_budget.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        let limit = if cfg!(target_os = "android") { 35 } else { 60 };
+        match tokio::time::timeout(Duration::from_secs(limit), self.open_track(video_id, generation)).await {
+            Ok(result) => result,
+            Err(_) => {
+                if self.play_generation.compare_exchange(generation, generation + 1, Ordering::SeqCst, Ordering::SeqCst).is_ok() {
+                    self.is_buffering.store(false, Ordering::SeqCst);
+                    if let Some(buffer) = self.active_progressive.lock().unwrap_or_else(|e| e.into_inner()).take() {
+                        buffer.mark_failed("Stream open timeout".into());
+                    }
+                }
+                Err(anyhow!("Pemuatan lagu timeout setelah {limit} detik. Periksa koneksi internet."))
+            }
+        }
+    }
+
+    async fn open_track(&self, video_id: &str, generation: u64) -> Result<ResolvedStream> {
+        let play_started = std::time::Instant::now();
+        if self.is_stale(generation) {
+            return Err(anyhow!("Playback request superseded"));
         }
         if let Some(prev) = self.active_progressive.lock().unwrap_or_else(|e| e.into_inner()).take() {
             prev.mark_failed("Playback request superseded".to_string());
@@ -2029,7 +2050,7 @@ impl StreamPlayer {
                             canvas_url: None,
                         };
 
-                        *self.current_stream.write().await = Some(meta.clone());
+                        self.publish_stream(generation, meta.clone()).await?;
                         if let Some(next_id) = self.preloader.next_after(video_id).await {
                             if next_id != video_id {
                                 self.prefetch_triggered_for.write().await.insert(next_id.clone());
@@ -2107,7 +2128,7 @@ impl StreamPlayer {
                                 meta.duration_secs = probed_dur
                                     .unwrap_or_else(|| (m.len() * 8) / (meta.bitrate.max(128000) as u64)) as u32;
                             }
-                            *self.current_stream.write().await = Some(meta.clone());
+                            self.publish_stream(generation, meta.clone()).await?;
                             if let Some(next_id) = self.preloader.next_after(video_id).await {
                                 if next_id != video_id {
                                     self.prefetch_triggered_for.write().await.insert(next_id.clone());
@@ -2309,9 +2330,19 @@ impl StreamPlayer {
                 final_meta.duration_secs = ((len * 8) / (final_meta.bitrate.max(128000) as u64)) as u32;
             }
         }
-        *self.current_stream.write().await = Some(final_meta.clone());
+        self.publish_stream(generation, final_meta.clone()).await?;
         latency_log(video_id, "decoder_ready", play_started);
         Ok(final_meta)
+    }
+
+    async fn publish_stream(&self, generation: u64, stream: ResolvedStream) -> Result<()> {
+        let mut current = self.current_stream.write().await;
+        if self.is_stale(generation) {
+            return Err(anyhow!("Playback request superseded"));
+        }
+        *current = Some(stream);
+        self.ready_generation.store(generation, Ordering::SeqCst);
+        Ok(())
     }
 
     pub async fn play_local(&self, path: std::path::PathBuf, mut meta: ResolvedStream) -> Result<ResolvedStream> {
@@ -2343,7 +2374,7 @@ impl StreamPlayer {
             }
         }
 
-        *self.current_stream.write().await = Some(meta.clone());
+        self.publish_stream(generation, meta.clone()).await?;
         Ok(meta)
     }
 
@@ -2361,6 +2392,11 @@ impl StreamPlayer {
     /// track) and single-flight so the tail tasks don't each spawn their own retry.
     /// Returns the new stream meta on success. Budget is reset on clean success.
     pub async fn recover_current(&self, video_id: &str, resume_secs: f32) -> Result<ResolvedStream> {
+        let generation = self.ready_generation.load(Ordering::SeqCst);
+        if generation == 0 || self.current_stream.read().await.as_ref().is_none_or(|m| m.video_id != video_id)
+            || self.is_stale(generation) || self.is_buffering.load(Ordering::SeqCst) {
+            return Err(anyhow!("Playback request superseded"));
+        }
         // single-flight: only one recovery in flight at a time
         if self.recovery_active.swap(true, Ordering::SeqCst) {
             return Err(anyhow!("Recovery already in progress"));
@@ -2370,36 +2406,33 @@ impl StreamPlayer {
             let mut m = self.recovery_budget.lock().unwrap_or_else(|e| e.into_inner());
             let e = m.entry(video_id.to_string()).or_insert(0);
             if *e >= 3 {
+                let notify = *e == 3;
+                *e = 4;
                 self.recovery_active.store(false, Ordering::SeqCst);
+                if !notify { return Err(anyhow!("Recovery disabled")); }
                 return Err(anyhow!("Recovery budget exhausted for {video_id}"));
             }
             *e += 1;
             *e
         };
         let _ = eprintln!("recover_current: reopening {video_id} attempt {attempts_left} from {resume_secs:.1}s");
-        // Clear the stale progressive buffer so the audio thread stops decoding a dead reader.
-        if let Some(prev) = self.active_progressive.lock().unwrap_or_else(|e| e.into_inner()).take() {
-            prev.mark_failed("Recovery: reopening stream".to_string());
-        }
-        // Invalidate stale URL cache before reopening so attempt 1 gets a fresh CDN URL.
-        self.extractor.invalidate_stream_cache(video_id).await;
         self.is_buffering.store(true, Ordering::SeqCst);
-        let result = self.play_track(video_id).await;
+        self.extractor.invalidate_stream_cache(video_id).await;
+        // A recovery belongs to the original request. Never allocate a newer
+        // generation that could override a user skip or stop.
+        let result = tokio::time::timeout(Duration::from_secs(35), self.open_track(video_id, generation))
+            .await.unwrap_or_else(|_| Err(anyhow!("Recovery timeout")));
+        let result = if self.is_stale(generation) {
+            Err(anyhow!("Playback request superseded"))
+        } else {
+            self.is_buffering.store(false, Ordering::SeqCst);
+            match result {
+                Ok(meta) if resume_secs > 1.0 => self.seek_to(resume_secs).await.map(|_| meta),
+                other => other,
+            }
+        };
         self.recovery_active.store(false, Ordering::SeqCst);
-        match result {
-            Ok(meta) => {
-                if resume_secs > 1.0 {
-                    let _ = self.seek_to(resume_secs).await;
-                }
-                self.recovery_budget.lock().unwrap_or_else(|e| e.into_inner()).remove(video_id);
-                self.is_buffering.store(false, Ordering::SeqCst);
-                Ok(meta)
-            }
-            Err(e) => {
-                self.is_buffering.store(false, Ordering::SeqCst);
-                Err(e)
-            }
-        }
+        result
     }
 
     pub async fn fetch_radio_tracks(&self, video_id: &str) -> Result<Vec<TrackInfo>> {
@@ -2465,34 +2498,31 @@ impl StreamPlayer {
     }
 
     pub async fn set_queue(&self, video_ids: Vec<String>) {
+        self.set_queue_at(video_ids, None).await;
+    }
+
+    pub async fn set_queue_at(&self, video_ids: Vec<String>, index: Option<usize>) {
         self.preloader.set_queue(video_ids.clone()).await;
         let current_vid = self.current_stream.read().await.as_ref().map(|c| c.video_id.clone());
         let mut q_guard = self.play_queue.write().await;
         let prev_repeat = q_guard.repeat();
         let mut next_q = crate::queue::PlayQueue::from_ids(video_ids);
         next_q.set_repeat(prev_repeat);
-        if let Some(ref vid) = current_vid {
-            if let Some(entry) = next_q.entry_for_video(vid) {
-                next_q.set_current(entry);
-            }
+        let selected = index.and_then(|i| next_q.entry_at(i))
+            .or_else(|| current_vid.as_deref().and_then(|id| next_q.entry_for_video(id)));
+        if let Some(entry) = selected {
+            next_q.set_current(entry);
         }
         *q_guard = next_q;
-        drop(q_guard);
-        if let Some(vid) = current_vid {
-            if let Some(next_id) = self.preloader.next_after(&vid).await {
-                let preloader = self.preloader.clone();
-                tokio::spawn(async move {
-                    let _ = preloader.preresolve_url(&next_id).await;
-                });
-            }
-        }
+        // The playback ticker warms the next URL once the current song is audible.
     }
 
     pub async fn queue_next(&self, current_video_id: &str) -> Option<String> {
         let mut q = self.play_queue.write().await;
         // Honour the stored occurrence first so duplicates keep advancing past
         // their own slot instead of rewinding to the first copy each call.
-        let current_entry = q.current().or_else(|| q.entry_for_video(current_video_id))?;
+        let current_entry = q.current().filter(|&id| q.video_id(id) == Some(current_video_id))
+            .or_else(|| q.entry_for_video(current_video_id))?;
         let target = q.peek_next(current_entry)?;
         q.set_current(target);
         q.video_id(target).map(String::from)
@@ -2500,7 +2530,8 @@ impl StreamPlayer {
 
     pub async fn queue_prev(&self, current_video_id: &str) -> Option<String> {
         let mut q = self.play_queue.write().await;
-        let current_entry = q.current().or_else(|| q.entry_for_video(current_video_id))?;
+        let current_entry = q.current().filter(|&id| q.video_id(id) == Some(current_video_id))
+            .or_else(|| q.entry_for_video(current_video_id))?;
         let target = q.peek_prev(current_entry)?;
         q.set_current(target);
         q.video_id(target).map(String::from)
@@ -2545,7 +2576,7 @@ impl StreamPlayer {
         // end is ONLY PlayerPhase::Ended; a failure (phase=Error) must NOT be
         // treated as "ended" — otherwise every network hiccup becomes an auto-skip
         // (C01/C02). Error details ride on player_state/last_error instead.
-        let is_ended = player_phase == PlayerPhase::Ended;
+        let is_ended = player_phase == PlayerPhase::Ended && !self.is_buffering.load(Ordering::SeqCst);
         let remaining = duration_secs - position_secs;
 
         if is_playing && duration_secs > 0.0 {
@@ -2783,6 +2814,23 @@ mod tests {
     }
 
     #[test]
+    fn range_accepts_short_final_chunk_and_rejects_wrong_offset() {
+        assert!(super::valid_range("bytes 0-999/1000", 0, 65535));
+        assert!(super::valid_range("bytes 100-199/300", 100, 199));
+        assert!(!super::valid_range("bytes 0-99/300", 100, 199));
+        assert!(!super::valid_range("bytes 100-150/300", 100, 199));
+    }
+
+    #[tokio::test]
+    async fn stopped_song_cannot_restart_from_delayed_recovery() {
+        let player = super::StreamPlayer::new().unwrap();
+        player.stop().await;
+        let before = player.play_generation.load(std::sync::atomic::Ordering::SeqCst);
+        assert!(player.recover_current("old", 50.0).await.is_err());
+        assert_eq!(before, player.play_generation.load(std::sync::atomic::Ordering::SeqCst));
+    }
+
+    #[test]
     fn parse_content_range_total_extracts_whole_size() {
         // C05: whole-size field drives total_size (and thus chunk planning);
         // a header here is the source of truth, not the guessed Content-Length.
@@ -2861,6 +2909,13 @@ mod tests {
         assert!(b2.is_failed());
         assert!(!b2_new.is_failed());
         assert_eq!(q.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn selected_duplicate_advances_from_its_actual_slot() {
+        let player = super::StreamPlayer::new().unwrap();
+        player.set_queue_at(vec!["a".into(), "b".into(), "a".into(), "c".into()], Some(2)).await;
+        assert_eq!(player.queue_next("a").await.as_deref(), Some("c"));
     }
 
     #[tokio::test]

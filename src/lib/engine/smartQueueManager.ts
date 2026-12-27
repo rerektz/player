@@ -12,6 +12,11 @@ export class SmartQueueManager {
   private sessionHistory: SessionTrackLog[] = [];
   private completedTracksSession: TrackInfo[] = [];
 
+  public resetSession() {
+    this.sessionHistory = [];
+    this.completedTracksSession = [];
+  }
+
   public logTrackPlayed(track: TrackInfo): void {
     if (!track || !track.id) return;
     this.sessionHistory.push({

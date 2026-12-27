@@ -101,10 +101,19 @@
   }
 
   async function handleLogout() {
-    await signOutCloud();
-    account = { loggedIn: false, userId: null, username: null };
-    onSyncComplete?.(null);
-    onShowToast('Keluar dari akun RMusic Cloud.');
+    if (isSubmitting || isSyncing) return;
+    isSubmitting = true;
+    try {
+      await signOutCloud();
+      account = { loggedIn: false, userId: null, username: null };
+      refreshLocalCounts();
+      onSyncComplete?.(null);
+      onShowToast('Keluar dari akun RMusic Cloud.');
+    } catch (err) {
+      onShowToast(err instanceof Error ? err.message : 'Gagal keluar dari akun.');
+    } finally {
+      isSubmitting = false;
+    }
   }
 
   function switchMode(next: 'login' | 'register') {
@@ -179,6 +188,7 @@
         <button
           type="button"
           onclick={handleLogout}
+          disabled={isSubmitting || isSyncing}
           class="rm-btn-ghost w-full h-11 px-5 rounded-full text-sm font-semibold cursor-pointer"
         >
           Keluar dari Akun

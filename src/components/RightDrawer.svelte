@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { syncUserStateToCloud } from '../lib/cloudSync';
   import { invoke } from '@tauri-apps/api/core';
   import Icon from './Icon.svelte';
   import LyricsView from './LyricsView.svelte';
@@ -148,6 +149,7 @@
       avatar_url: aAvatar,
       subscriber_count: aSubs
     });
+    syncUserStateToCloud({ saved_artists: library.get().saved_artists });
   }
 
   let showTranslation = $state(isTranslationEnabled());

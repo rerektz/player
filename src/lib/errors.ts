@@ -350,7 +350,7 @@ export async function withRetry<T>(
         : humanizeError(err).recoverable;
 
       // Backend caps already spent the full wait budget; retrying a timeout only doubles the hang.
-      const alreadyTimedOut = rawErrorString(err).toLowerCase().includes('timeout');
+      const alreadyTimedOut = /timeout|timed out/i.test(rawErrorString(err));
 
       if (!retryable || alreadyTimedOut || attempt === attempts) break;
 

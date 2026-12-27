@@ -104,10 +104,11 @@ impl PlayQueue {
 
     /// Entry id matching the first occurrence of `video_id`, if any.
     pub fn entry_for_video(&self, video_id: &str) -> Option<u64> {
-        self.entries
-            .iter()
-            .find(|(_, v)| v.as_str() == video_id)
-            .map(|(&id, _)| id)
+        self.order.iter().copied().find(|&id| self.video_id(id) == Some(video_id))
+    }
+
+    pub fn entry_at(&self, index: usize) -> Option<u64> {
+        self.order.get(index).copied()
     }
 
     /// The entry scheduled to play after the one at `current_id`, honouring

@@ -1063,11 +1063,8 @@ async fn play_track(
     video_id: String,
     state: State<'_, AppState>,
 ) -> Result<ResolvedStream, String> {
-    // Resolve bisa cold-start rustypipe (PoToken); cap 60s agar koneksi mati tidak menggantung UI.
-    match tokio::time::timeout(Duration::from_secs(60), state.player.play_track(&video_id)).await {
-        Ok(res) => res.map_err(|e| e.to_string()),
-        Err(_) => Err("Pemuatan lagu timeout: batas 60 detik terlampaui. Periksa koneksi internet lalu coba lagi.".into()),
-    }
+    // The player owns the deadline so it can cancel only the timed-out request.
+    state.player.play_track(&video_id).await.map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -1182,8 +1179,8 @@ async fn seek_to(seconds: f32, state: State<'_, AppState>) -> Result<(), String>
 }
 
 #[tauri::command]
-async fn set_queue(video_ids: Vec<String>, state: State<'_, AppState>) -> Result<(), String> {
-    state.player.set_queue(video_ids).await;
+async fn set_queue(video_ids: Vec<String>, current_index: Option<usize>, state: State<'_, AppState>) -> Result<(), String> {
+    state.player.set_queue_at(video_ids, current_index).await;
     Ok(())
 }
 
@@ -1702,7 +1699,7 @@ pub fn run() {
                         // Auto-recover a failed/stalled stream on the SAME track: reopen and
                         // resume from last good position. Coalesced (once per ~2s) so the
                         // 100ms ticker can't spawn a storm; recover_current is single-flight inside.
-                        if state_update.player_state == PlayerPhase::Error {
+                        if state_update.player_state == PlayerPhase::Error && !state_update.is_buffering {
                             let too_soon = recovery_triggered_at
                                 .map(|t| t.elapsed() < Duration::from_secs(2))
                                 .unwrap_or(false);
@@ -1714,6 +1711,7 @@ pub fn run() {
                                 let rec_handle = handle.clone();
                                 tauri::async_runtime::spawn(async move {
                                     if let Err(e) = player_rec.recover_current(&rec_track, rec_pos).await {
+                                        if e.to_string() == "Recovery disabled" { return; }
                                         eprintln!("recover_current failed for {rec_track}: {e}");
                                         if e.to_string().contains("Recovery budget exhausted") {
                                             let _ = rec_handle.emit("player://recovery-exhausted", &rec_track);
