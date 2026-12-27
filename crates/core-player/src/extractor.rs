@@ -2575,9 +2575,9 @@ pub async fn get_home_feed(&self, recent_artists: Vec<String>, region: Option<St
             return s;
         }
 
-        // Fetch fresh visitorData from YouTube sw.js_data or desktop HTML
-        if let Ok(resp) = self.http.get("https://www.youtube.com/sw.js_data").send().await {
-            if let Ok(text) = resp.text().await {
+        // Fetch fresh visitorData with a tight 4s timeout so a slow page fetch never eats stream startup budget.
+        if let Ok(resp) = self.http.get("https://www.youtube.com/sw.js_data").timeout(Duration::from_secs(4)).send().await {
+            if let Ok(Ok(text)) = tokio::time::timeout(Duration::from_secs(4), resp.text()).await {
                 if let Some(mat) = SW_VISITOR_RE.as_ref().and_then(|re| re.find(&text)) {
                     let v = mat.as_str().to_string();
                     let v_disk = v.clone();
@@ -2589,8 +2589,8 @@ pub async fn get_home_feed(&self, recent_artists: Vec<String>, region: Option<St
             }
         }
 
-        if let Ok(resp) = self.http.get("https://www.youtube.com/").send().await {
-            if let Ok(text) = resp.text().await {
+        if let Ok(resp) = self.http.get("https://www.youtube.com/").timeout(Duration::from_secs(4)).send().await {
+            if let Ok(Ok(text)) = tokio::time::timeout(Duration::from_secs(4), resp.text()).await {
                 if let Some(cap) = HTML_VISITOR_RE.as_ref().and_then(|re| re.captures(&text)) {
                     let v = cap[1].to_string();
                     let v_disk = v.clone();
@@ -2608,6 +2608,7 @@ pub async fn get_home_feed(&self, recent_artists: Vec<String>, region: Option<St
     /// unthrottled streaming URLs without Google Video CDN 1MB 403 Forbidden limits.
     pub async fn extract_visionos_stream(&self, video_id: &str, quality_override: Option<&str>) -> Result<ResolvedStream> {
         let visitor_data = self.get_visitor_data().await;
+        let ua = "Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15";
 
         let body = serde_json::json!({
             "context": {
@@ -2617,10 +2618,11 @@ pub async fn get_home_feed(&self, recent_artists: Vec<String>, region: Option<St
                     "deviceMake": "Apple",
                     "deviceModel": "RealityDevice17,1",
                     "hl": "en",
+                    "gl": "US",
                     "osName": "visionOS",
                     "osVersion": "26.5.23O471",
                     "timeZone": "UTC",
-                    "userAgent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15",
+                    "userAgent": ua,
                     "utcOffsetMinutes": 0,
                     "visitorData": visitor_data
                 }
@@ -2628,19 +2630,15 @@ pub async fn get_home_feed(&self, recent_artists: Vec<String>, region: Option<St
             "videoId": video_id,
             "contentCheckOk": true,
             "racyCheckOk": true,
-            "playbackContext": {
-                "contentPlaybackContext": {
-                    "html5Preference": "HTML5_PREF_WANTS",
-                    "signatureTimestamp": 20753
-                }
-            }
         });
 
         let mut req = self.http.post("https://www.youtube.com/youtubei/v1/player?prettyPrint=false")
             .header("Origin", "https://www.youtube.com")
+            .header("User-Agent", ua)
             .header("X-YouTube-Client-Name", "101")
             .header("X-YouTube-Client-Version", "1.02")
             .header("Content-Type", "application/json")
+            .timeout(Duration::from_secs(10))
             .json(&body);
 
         if !visitor_data.is_empty() {
@@ -2652,8 +2650,75 @@ pub async fn get_home_feed(&self, recent_artists: Vec<String>, region: Option<St
             return Err(anyhow!("VisionOS API returned HTTP status {}", resp.status()));
         }
 
-        let json: serde_json::Value = resp.json().await?;
+        let json: serde_json::Value = tokio::time::timeout(Duration::from_secs(10), resp.json())
+            .await
+            .map_err(|_| anyhow!("VisionOS response body timed out"))??;
         self.parse_innertube_player_response(video_id, &json, "VisionOS", quality_override).await
+    }
+
+    /// Fallback stream extractor via iOS Producer client (modeled after ytm-rs):
+    /// returns direct unciphered AAC streams with no PO token, including Made-for-Kids tracks.
+    pub async fn extract_ios_producer_stream(&self, video_id: &str, quality_override: Option<&str>) -> Result<ResolvedStream> {
+        let visitor_data = self.get_visitor_data().await;
+        match self.extract_ios_producer_with_visitor(video_id, &visitor_data, quality_override).await {
+            Ok(stream) => Ok(stream),
+            Err(err) if !visitor_data.is_empty() => {
+                self.extract_ios_producer_with_visitor(video_id, "", quality_override)
+                    .await
+                    .or(Err(err))
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    async fn extract_ios_producer_with_visitor(
+        &self,
+        video_id: &str,
+        visitor_data: &str,
+        quality_override: Option<&str>,
+    ) -> Result<ResolvedStream> {
+        let ua = "com.google.ios.youtubeproducer/0.147.945 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)";
+        let body = serde_json::json!({
+            "context": {
+                "client": {
+                    "clientName": "IOS_PRODUCER",
+                    "clientVersion": "0.147.945",
+                    "deviceMake": "Apple",
+                    "deviceModel": "iPhone16,2",
+                    "hl": "en",
+                    "gl": "US",
+                    "osName": "iPhone",
+                    "osVersion": "18.3.2.22D82",
+                    "userAgent": ua,
+                    "visitorData": visitor_data
+                }
+            },
+            "videoId": video_id,
+            "contentCheckOk": true,
+            "racyCheckOk": true,
+        });
+
+        let mut req = self.http.post("https://www.youtube.com/youtubei/v1/player?prettyPrint=false")
+            .header("User-Agent", ua)
+            .header("X-YouTube-Client-Name", "92")
+            .header("X-YouTube-Client-Version", "0.147.945")
+            .header("Content-Type", "application/json")
+            .timeout(Duration::from_secs(10))
+            .json(&body);
+
+        if !visitor_data.is_empty() {
+            req = req.header("X-Goog-Visitor-Id", visitor_data);
+        }
+
+        let resp = req.send().await?;
+        if !resp.status().is_success() {
+            return Err(anyhow!("iOS Producer API returned HTTP status {}", resp.status()));
+        }
+
+        let json: serde_json::Value = tokio::time::timeout(Duration::from_secs(10), resp.json())
+            .await
+            .map_err(|_| anyhow!("iOS Producer response body timed out"))??;
+        self.parse_innertube_player_response(video_id, &json, "iOSProducer", quality_override).await
     }
 
     /// Secondary fallback stream extractor via Android VR (Oculus Quest 3) Innertube client:
@@ -2708,6 +2773,25 @@ pub async fn get_home_feed(&self, recent_artists: Vec<String>, region: Option<St
     /// Tertiary fallback stream extractor via iOS Innertube client (updated 20.10.4):
     pub async fn extract_ios_stream(&self, video_id: &str, quality_override: Option<&str>) -> Result<ResolvedStream> {
         let visitor_data = self.get_visitor_data().await;
+        match self.extract_ios_stream_with_visitor(video_id, &visitor_data, quality_override).await {
+            Ok(stream) => Ok(stream),
+            Err(err) if !visitor_data.is_empty() => {
+                // Stale/bot-flagged visitorData can make YouTube reject an otherwise playable track.
+                self.invalidate_visitor_data().await;
+                self.extract_ios_stream_with_visitor(video_id, "", quality_override)
+                    .await
+                    .or(Err(err))
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    async fn extract_ios_stream_with_visitor(
+        &self,
+        video_id: &str,
+        visitor_data: &str,
+        quality_override: Option<&str>,
+    ) -> Result<ResolvedStream> {
         let ios_ua = "com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X)";
 
         let body = serde_json::json!({
@@ -2737,10 +2821,11 @@ pub async fn get_home_feed(&self, recent_artists: Vec<String>, region: Option<St
             .header("X-YouTube-Client-Name", "5")
             .header("X-YouTube-Client-Version", "20.10.4")
             .header("Content-Type", "application/json")
+            .timeout(Duration::from_secs(10))
             .json(&body);
 
         if !visitor_data.is_empty() {
-            req = req.header("X-Goog-Visitor-Id", &visitor_data);
+            req = req.header("X-Goog-Visitor-Id", visitor_data);
         }
 
         let resp = req.send().await?;
@@ -2748,7 +2833,9 @@ pub async fn get_home_feed(&self, recent_artists: Vec<String>, region: Option<St
             return Err(anyhow!("iOS Innertube API returned HTTP status {}", resp.status()));
         }
 
-        let json: serde_json::Value = resp.json().await?;
+        let json: serde_json::Value = tokio::time::timeout(Duration::from_secs(10), resp.json())
+            .await
+            .map_err(|_| anyhow!("iOS Innertube response body timed out"))??;
         self.parse_innertube_player_response(video_id, &json, "iOS", quality_override).await
     }
 
@@ -2937,19 +3024,25 @@ pub async fn get_home_feed(&self, recent_artists: Vec<String>, region: Option<St
             self.invalidate_visitor_data().await;
         }
 
-        // 1. Race VisionOS, iOS, and AndroidVR concurrently: return the first Ok immediately
+        // 1. Race iOS, iOS Producer (ytm-rs fallback for Made-for-Kids/refused tracks), VisionOS, and AndroidVR
         let mut set = tokio::task::JoinSet::new();
         {
             let ext = self.clone();
             let vid = video_id.to_string();
             let q = quality_override.map(|s| s.to_string());
-            set.spawn(async move { ext.extract_visionos_stream(&vid, q.as_deref()).await });
+            set.spawn(async move { ext.extract_ios_stream(&vid, q.as_deref()).await });
         }
         {
             let ext = self.clone();
             let vid = video_id.to_string();
             let q = quality_override.map(|s| s.to_string());
-            set.spawn(async move { ext.extract_ios_stream(&vid, q.as_deref()).await });
+            set.spawn(async move { ext.extract_ios_producer_stream(&vid, q.as_deref()).await });
+        }
+        {
+            let ext = self.clone();
+            let vid = video_id.to_string();
+            let q = quality_override.map(|s| s.to_string());
+            set.spawn(async move { ext.extract_visionos_stream(&vid, q.as_deref()).await });
         }
         {
             let ext = self.clone();

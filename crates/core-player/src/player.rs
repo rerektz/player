@@ -509,20 +509,21 @@ impl Preloader {
                             .await;
                         match resp {
                             Ok(r) if r.status().is_success() || r.status() == reqwest::StatusCode::PARTIAL_CONTENT => {
-                                match r.bytes().await {
-                                    Ok(b) => return Ok((i, b)),
-                                    Err(e) => last_err = Some(e.to_string()),
+                                match tokio::time::timeout(std::time::Duration::from_secs(12), r.bytes()).await {
+                                    Ok(Ok(b)) => return Ok((i, b)),
+                                    Ok(Err(e)) => last_err = Some(e.to_string()),
+                                    Err(_) => last_err = Some("Parallel chunk body timeout".into()),
                                 }
                             }
                             Ok(r) if r.status() == reqwest::StatusCode::FORBIDDEN => {
                                 if let Ok(r2) = client.get(&url)
                                     .header("Range", format!("bytes={start}-{end}"))
                                     .header("User-Agent", ios_ua)
-                                    .timeout(std::time::Duration::from_secs(20))
+                                    .timeout(std::time::Duration::from_secs(10))
                                     .send()
                                     .await
                                 {
-                                    if let Ok(b) = r2.bytes().await {
+                                    if let Ok(Ok(b)) = tokio::time::timeout(std::time::Duration::from_secs(12), r2.bytes()).await {
                                         return Ok((i, b));
                                     }
                                 }
