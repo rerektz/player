@@ -45,4 +45,40 @@ describe('search relevance ranking', () => {
     ]), 'bohemian rhapsody');
     expect(ids(r)[0]).toBe('match');
   });
+
+  it('matches CJK, diacritics, and artist typos accurately', () => {
+    const cjk = ranker.reRankSearchResults(result([
+      track({ id: 'wrong', title: 'Random Track', artist: 'Other' }),
+      track({ id: 'jp', title: 'IRIS OUT', artist: '米津玄師' }),
+    ]), '米津玄師');
+    expect(ids(cjk)[0]).toBe('jp');
+
+    const diacritic = ranker.reRankSearchResults(result([
+      track({ id: 'other', title: 'Halo Glow', artist: 'Someone' }),
+      track({ id: 'bey', title: 'Halo', artist: 'Beyoncé' }),
+    ]), 'beyonce halo');
+    expect(ids(diacritic)[0]).toBe('bey');
+
+    const typo = ranker.reRankSearchResults(result([
+      track({ id: 'other', title: 'Another Song', artist: 'Nobody' }),
+      track({ id: 'cp', title: 'Yellow', artist: 'Coldplay' }),
+    ]), 'colpdlay yellow');
+    expect(ids(typo)[0]).toBe('cp');
+  });
+
+  it('ranks exact artist/album matches first in secondary sections', () => {
+    const r = ranker.reRankSearchResults({
+      tracks: [],
+      albums: [
+        { id: 'a1', name: 'Parachutes Deluxe Live', artist: 'Coldplay', cover_url: '' },
+        { id: 'a2', name: 'Parachutes', artist: 'Coldplay', cover_url: '' },
+      ],
+      artists: [
+        { id: 'ar1', name: 'Ado Cover Band', avatar_url: '' },
+        { id: 'ar2', name: 'Ado', avatar_url: '' },
+      ],
+      playlists: [],
+    }, 'ado');
+    expect(r.artists[0].id).toBe('ar2');
+  });
 });

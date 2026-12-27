@@ -240,7 +240,8 @@ impl Read for ProgressiveReader {
             }
             // Tell demand-first workers to prioritize this chunk (and forward) on start/seek.
             g.wanted_idx = idx;
-            let (next_g, wait_res) = cvar.wait_timeout(g, Duration::from_secs(30)).unwrap_or_else(|e| e.into_inner());
+            // Fail fast on stalled CDN sockets so recovery kicks in promptly instead of freezing 30s.
+            let (next_g, wait_res) = cvar.wait_timeout(g, Duration::from_secs(15)).unwrap_or_else(|e| e.into_inner());
             g = next_g;
             if wait_res.timed_out() && g.chunks[idx].is_none() && g.failed.is_none() && !g.finished {
                 // Propagate the stall to the buffer state so QueryStatus reports Error,
@@ -287,7 +288,7 @@ async fn fetch_range_chunk_with_len(
             .get(url)
             .header("Range", &range_hdr)
             .header("User-Agent", ios_ua)
-            .timeout(Duration::from_secs(20))
+            .timeout(Duration::from_secs(10))
             .send()
             .await;
 
@@ -296,7 +297,7 @@ async fn fetch_range_chunk_with_len(
                 .get(url)
                 .header("Range", &range_hdr)
                 .header("User-Agent", default_ua)
-                .timeout(Duration::from_secs(20))
+                .timeout(Duration::from_secs(10))
                 .send()
                 .await;
         }
@@ -315,20 +316,21 @@ async fn fetch_range_chunk_with_len(
                             None
                         }
                     });
-                // Validate the actual byte range we got, so a misranged / truncated
-                // body is rejected instead of stitched into the decoder (C05).
+                // Validate the actual byte range we got, AND bound body read time so a
+                // stalled CDN socket after 206 headers never hangs playback forever.
                 let expected = end.saturating_sub(start) + 1;
-                match r.bytes().await {
-                    Ok(b) if !b.is_empty() && b.len() as u64 == expected => return Ok((b, total_from_hdr)),
-                    Ok(b) if !b.is_empty() => {
+                match tokio::time::timeout(Duration::from_secs(12), r.bytes()).await {
+                    Ok(Ok(b)) if !b.is_empty() && b.len() as u64 == expected => return Ok((b, total_from_hdr)),
+                    Ok(Ok(b)) if !b.is_empty() => {
                         last_err = Some(format!(
                             "Chunk length mismatch: got {}, expected {}",
                             b.len(),
                             expected
                         ));
                     }
-                    Ok(_) => last_err = Some("Empty chunk body".to_string()),
-                    Err(e) => last_err = Some(e.to_string()),
+                    Ok(Ok(_)) => last_err = Some("Empty chunk body".to_string()),
+                    Ok(Err(e)) => last_err = Some(e.to_string()),
+                    Err(_) => last_err = Some("Chunk body read timeout".to_string()),
                 }
             }
             Ok(r) => last_err = Some(format!("HTTP {}", r.status())),
@@ -348,7 +350,7 @@ fn parse_content_range_total(cr: &str) -> Option<u64> {
 }
 
 /// 2. `Preloader`: Pre-resolves the stream URL and pre-buffers the next song in queue.
-const MAX_PREFETCHED_PROGRESSIVE: usize = 3;
+const MAX_PREFETCHED_PROGRESSIVE: usize = 2;
 
 fn push_prefetched_progressive(
     queue: &mut std::collections::VecDeque<(String, ProgressiveStreamBuffer, ResolvedStream)>,
@@ -2133,13 +2135,27 @@ impl StreamPlayer {
         } else if let Some((prefetched, meta)) = self.preloader.take_prefetched(video_id) {
             Ok(StreamSource::Full(prefetched, meta))
         } else {
-            match self.preloader.open_progressive_stream(video_id).await {
-                Ok((prog, meta)) => Ok(StreamSource::Progressive(prog, meta)),
-                Err(_) => {
+            match tokio::time::timeout(
+                Duration::from_secs(15),
+                self.preloader.open_progressive_stream(video_id),
+            )
+            .await
+            {
+                Ok(Ok((prog, meta))) => Ok(StreamSource::Progressive(prog, meta)),
+                _ => {
                     if self.is_stale(generation) {
                         Err(anyhow!("Playback request superseded"))
                     } else {
-                        self.preloader.open_stream(video_id).await.map(|(b, m)| StreamSource::Full(b, m))
+                        match tokio::time::timeout(
+                            Duration::from_secs(25),
+                            self.preloader.open_stream(video_id),
+                        )
+                        .await
+                        {
+                            Ok(Ok((b, m))) => Ok(StreamSource::Full(b, m)),
+                            Ok(Err(e)) => Err(e),
+                            Err(_) => Err(anyhow!("Stream open timed out for {video_id}")),
+                        }
                     }
                 }
             }
@@ -2228,7 +2244,12 @@ impl StreamPlayer {
             if self.is_stale(generation) {
                 return Err(anyhow!("Playback request superseded"));
             }
-            if let Ok((fresh_bytes, fresh_meta)) = self.preloader.open_stream(video_id).await {
+            if let Ok(Ok((fresh_bytes, fresh_meta))) = tokio::time::timeout(
+                Duration::from_secs(25),
+                self.preloader.open_stream(video_id),
+            )
+            .await
+            {
                 if self.is_stale(generation) {
                     return Err(anyhow!("Playback request superseded"));
                 }
@@ -2430,9 +2451,20 @@ impl StreamPlayer {
 
     pub async fn set_queue(&self, video_ids: Vec<String>) {
         self.preloader.set_queue(video_ids.clone()).await;
-        *self.play_queue.write().await = crate::queue::PlayQueue::from_ids(video_ids);
-        if let Some(current) = self.current_stream.read().await.as_ref() {
-            if let Some(next_id) = self.preloader.next_after(&current.video_id).await {
+        let current_vid = self.current_stream.read().await.as_ref().map(|c| c.video_id.clone());
+        let mut q_guard = self.play_queue.write().await;
+        let prev_repeat = q_guard.repeat();
+        let mut next_q = crate::queue::PlayQueue::from_ids(video_ids);
+        next_q.set_repeat(prev_repeat);
+        if let Some(ref vid) = current_vid {
+            if let Some(entry) = next_q.entry_for_video(vid) {
+                next_q.set_current(entry);
+            }
+        }
+        *q_guard = next_q;
+        drop(q_guard);
+        if let Some(vid) = current_vid {
+            if let Some(next_id) = self.preloader.next_after(&vid).await {
                 let preloader = self.preloader.clone();
                 tokio::spawn(async move {
                     let _ = preloader.preresolve_url(&next_id).await;
@@ -2501,21 +2533,35 @@ impl StreamPlayer {
         let is_ended = player_phase == PlayerPhase::Ended;
         let remaining = duration_secs - position_secs;
 
-        if is_playing && duration_secs > 0.0 && (position_secs >= 2.0 || remaining <= 15.0) {
-            // Prefetch next track right after playback settles (0ms manual/auto Next),
-            // and expand to 3 upcoming tracks in the last 15 seconds.
-            let lookahead = if remaining <= 15.0 && remaining > 0.0 { 3 } else { 1 };
-            for next_id in self.preloader.next_n_after(&track_id, lookahead).await {
-                if next_id == track_id {
-                    continue;
+        if is_playing && duration_secs > 0.0 {
+            if position_secs >= 3.0 && remaining > 20.0 {
+                // Warm ONLY URL metadata for the next track early (zero CDN byte throttling).
+                for next_id in self.preloader.next_n_after(&track_id, 1).await {
+                    if next_id == track_id {
+                        continue;
+                    }
+                    if !self.prefetch_triggered_for.read().await.contains(&format!("url:{next_id}")) {
+                        self.prefetch_triggered_for.write().await.insert(format!("url:{next_id}"));
+                        let preloader = self.preloader.clone();
+                        tokio::spawn(async move {
+                            let _ = preloader.preresolve_url(&next_id).await;
+                        });
+                    }
                 }
-                let already_prefetched = self.prefetch_triggered_for.read().await.contains(&next_id);
-                if !already_prefetched {
-                    self.prefetch_triggered_for.write().await.insert(next_id.clone());
-                    let preloader = self.preloader.clone();
-                    tokio::spawn(async move {
-                        let _ = preloader.prefetch_next_chunk(&next_id).await;
-                    });
+            } else if remaining <= 20.0 && remaining > 0.0 {
+                // Download audio bytes for ONLY 1 immediate next track to avoid YouTube CDN throttling
+                // that previously stalled playback around track #3 when 3 tracks × 4 workers ran at once.
+                for next_id in self.preloader.next_n_after(&track_id, 1).await {
+                    if next_id == track_id {
+                        continue;
+                    }
+                    if !self.prefetch_triggered_for.read().await.contains(&next_id) {
+                        self.prefetch_triggered_for.write().await.insert(next_id.clone());
+                        let preloader = self.preloader.clone();
+                        tokio::spawn(async move {
+                            let _ = preloader.prefetch_next_chunk(&next_id).await;
+                        });
+                    }
                 }
             }
         }
@@ -2527,7 +2573,7 @@ impl StreamPlayer {
             is_playing,
             is_buffering: self.is_buffering.load(Ordering::SeqCst),
             stream_itag,
-            prefetched_next_id: self.prefetch_triggered_for.read().await.iter().next().cloned(),
+            prefetched_next_id: self.prefetch_triggered_for.read().await.iter().find(|s| !s.starts_with("url:")).cloned(),
             is_ended,
             player_state: player_phase,
             last_error,
@@ -2785,23 +2831,127 @@ mod tests {
         let b1 = ProgressiveStreamBuffer::new(&[(0, 9)], 10);
         let b2 = ProgressiveStreamBuffer::new(&[(0, 9)], 10);
         let b3 = ProgressiveStreamBuffer::new(&[(0, 9)], 10);
-        let b4 = ProgressiveStreamBuffer::new(&[(0, 9)], 10);
         super::push_prefetched_progressive(&mut q, "v1".into(), b1.clone(), meta("v1"));
         super::push_prefetched_progressive(&mut q, "v2".into(), b2.clone(), meta("v2"));
-        super::push_prefetched_progressive(&mut q, "v3".into(), b3.clone(), meta("v3"));
-        assert_eq!(q.len(), 3);
+        assert_eq!(q.len(), 2);
         assert!(!b1.is_failed());
-        super::push_prefetched_progressive(&mut q, "v4".into(), b4.clone(), meta("v4"));
-        assert_eq!(q.len(), 3);
+        super::push_prefetched_progressive(&mut q, "v3".into(), b3.clone(), meta("v3"));
+        assert_eq!(q.len(), 2);
         assert!(b1.is_failed(), "evicted oldest entry must cancel its background workers");
-        assert!(!b2.is_failed() && !b3.is_failed() && !b4.is_failed());
-        assert_eq!(q.iter().map(|(id, _, _)| id.as_str()).collect::<Vec<_>>(), vec!["v2", "v3", "v4"]);
+        assert!(!b2.is_failed() && !b3.is_failed());
+        assert_eq!(q.iter().map(|(id, _, _)| id.as_str()).collect::<Vec<_>>(), vec!["v2", "v3"]);
         // Replacing an existing entry cancels the old buffer without shrinking other slots.
         let b2_new = ProgressiveStreamBuffer::new(&[(0, 9)], 10);
         super::push_prefetched_progressive(&mut q, "v2".into(), b2_new.clone(), meta("v2"));
         assert!(b2.is_failed());
         assert!(!b2_new.is_failed());
-        assert_eq!(q.len(), 3);
+        assert_eq!(q.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn set_queue_preserves_repeat_and_current_track() {
+        let player = super::StreamPlayer::new().expect("StreamPlayer::new");
+        player.set_repeat(crate::queue::RepeatMode::All).await;
+        *player.current_stream.write().await = Some(crate::ResolvedStream {
+            video_id: "c".into(),
+            url: "https://x".into(),
+            itag: 251,
+            mime_hint: "webm".into(),
+            bitrate: 128000,
+            content_length: Some(100),
+            expires_at: u64::MAX,
+            duration_secs: 180,
+            title: String::new(),
+            artist: String::new(),
+            thumbnail_url: String::new(),
+            is_local: false,
+            canvas_url: None,
+        });
+        player.set_queue(vec!["a".into(), "b".into(), "c".into(), "d".into()]).await;
+        assert_eq!(player.play_queue.read().await.repeat(), crate::queue::RepeatMode::All);
+        assert_eq!(player.queue_next("c").await.as_deref(), Some("d"));
+        assert_eq!(player.queue_next("d").await.as_deref(), Some("a"));
+    }
+
+    #[tokio::test]
+    async fn stress_50_track_playlist_transitions_and_rapid_cancel() {
+        let player = super::StreamPlayer::new().expect("StreamPlayer::new");
+        // 50 tracks including duplicate IDs at positions 12 and 37.
+        let mut playlist: Vec<String> = (0..50).map(|i| format!("trk_{i:02}")).collect();
+        playlist[37] = playlist[12].clone();
+
+        // 1. Repeat Off: walk all 50 tracks sequentially with mid-playlist set_queue updates.
+        player.set_repeat(crate::queue::RepeatMode::Off).await;
+        player.set_queue(playlist.clone()).await;
+        player.queue_mark_current(&playlist[0]).await;
+
+        for idx in 0..49usize {
+            // Simulate UI re-syncing queue at every 5th track (must NOT jump back to index 0).
+            if idx % 5 == 0 {
+                *player.current_stream.write().await = Some(crate::ResolvedStream {
+                    video_id: playlist[idx].clone(),
+                    url: "https://x".into(),
+                    itag: 251,
+                    mime_hint: "webm".into(),
+                    bitrate: 128000,
+                    content_length: Some(100),
+                    expires_at: u64::MAX,
+                    duration_secs: 180,
+                    title: String::new(),
+                    artist: String::new(),
+                    thumbnail_url: String::new(),
+                    is_local: false,
+                    canvas_url: None,
+                });
+                player.set_queue(playlist.clone()).await;
+            }
+            let next = player.queue_next(&playlist[idx]).await;
+            if idx < 12 || (idx >= 13 && idx < 37) {
+                assert_eq!(
+                    next.as_deref(),
+                    Some(playlist[idx + 1].as_str()),
+                    "step {idx} jumped to wrong track"
+                );
+            }
+        }
+
+        // 2. Repeat All: track 49 wraps cleanly back to track 0, never losing repeat mode.
+        player.set_repeat(crate::queue::RepeatMode::All).await;
+        player.set_queue(playlist.clone()).await;
+        assert_eq!(player.play_queue.read().await.repeat(), crate::queue::RepeatMode::All);
+        player.queue_mark_current(&playlist[49]).await;
+        assert_eq!(player.queue_next(&playlist[49]).await.as_deref(), Some(playlist[0].as_str()));
+
+        // 3. Rapid 50-track progressive open/cancel storm: no blocked reader may hang.
+        let mut readers = Vec::with_capacity(50);
+        let mut bufs = Vec::with_capacity(50);
+        for _ in 0..50 {
+            let b = ProgressiveStreamBuffer::new(&[(0, 99), (100, 199)], 200);
+            b.push_chunk(0, Bytes::from(vec![7u8; 100]));
+            let mut r = b.open_reader();
+            let mut head = [0u8; 100];
+            r.read_exact(&mut head).unwrap();
+            bufs.push(b);
+            readers.push(r);
+        }
+        let handles: Vec<_> = readers
+            .into_iter()
+            .map(|mut r| {
+                std::thread::spawn(move || {
+                    let mut tail = [0u8; 100];
+                    r.read_exact(&mut tail)
+                })
+            })
+            .collect();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        for b in &bufs {
+            b.mark_failed("Track superseded during 50-track stress".to_string());
+        }
+        for (i, h) in handles.into_iter().enumerate() {
+            assert!(h.join().unwrap().is_err(), "reader {i} should unblock with Err");
+        }
+        player.stop().await;
+        assert!(!player.is_buffering.load(std::sync::atomic::Ordering::SeqCst));
     }
 
     #[test]
@@ -2886,14 +3036,14 @@ mod tests {
             super::push_prefetched_progressive(&mut q.lock().unwrap(), id, b, meta(&format!("stress-{i}")));
         }
         let guard = q.lock().unwrap();
-        assert_eq!(guard.len(), 3);
+        assert_eq!(guard.len(), 2);
         assert_eq!(
             guard.iter().map(|(id, _, _)| id.as_str()).collect::<Vec<_>>(),
-            vec!["stress-47", "stress-48", "stress-49"]
+            vec!["stress-48", "stress-49"]
         );
         drop(guard);
         for (i, b) in all_bufs.iter().enumerate() {
-            if i < 47 {
+            if i < 48 {
                 assert!(b.is_failed(), "stress-{i} must be cancelled");
                 assert_eq!(b.claim_next_chunk(), None);
             } else {

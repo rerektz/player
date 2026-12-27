@@ -107,16 +107,31 @@ export class SmartQueueManager {
       }
     }
 
-    const fetchedPool: TrackInfo[] = [];
-
-    for (const seed of seeds) {
-      try {
-        const radio = await invokeFn<TrackInfo[]>('fetch_radio', { videoId: seed.id });
-        if (Array.isArray(radio)) {
-          fetchedPool.push(...radio);
+    // Fetch seeds in parallel so multi-seed autoplay resolves faster.
+    const seedResults = await Promise.all(
+      seeds.map(async (seed) => {
+        try {
+          const radio = await invokeFn<TrackInfo[]>('fetch_radio', { videoId: seed.id });
+          return Array.isArray(radio) ? radio : [];
+        } catch {
+          return [];
         }
-      } catch {
-        // continue
+      })
+    );
+
+    const fetchedPool: TrackInfo[] = [];
+    const firstIndex = new Map<string, number>();
+    const seedHits = new Map<string, number>();
+    for (const radio of seedResults) {
+      const seenInSeed = new Set<string>();
+      for (const item of radio) {
+        if (!item?.id) continue;
+        if (!firstIndex.has(item.id)) firstIndex.set(item.id, fetchedPool.length);
+        if (!seenInSeed.has(item.id)) {
+          seenInSeed.add(item.id);
+          seedHits.set(item.id, (seedHits.get(item.id) ?? 0) + 1);
+        }
+        fetchedPool.push(item);
       }
     }
 
@@ -125,7 +140,12 @@ export class SmartQueueManager {
       try {
         const searchFallback = await invokeFn<TrackInfo[]>('search_tracks', { query: currentTrack.artist || currentTrack.title });
         if (Array.isArray(searchFallback)) {
-          fetchedPool.push(...searchFallback.filter(t => t.id !== currentTrack.id));
+          for (const t of searchFallback) {
+            if (t?.id && t.id !== currentTrack.id) {
+              if (!firstIndex.has(t.id)) firstIndex.set(t.id, fetchedPool.length);
+              fetchedPool.push(t);
+            }
+          }
         }
       } catch {}
     }
@@ -136,19 +156,38 @@ export class SmartQueueManager {
       cleanList = fetchedPool.filter(f => !currentQueue.some(q => q.id === f.id));
     }
 
-    // Blend: radio's own source order (relevance) + capped affinity.
-    // Pure affinity let one favorite artist monopolize the queue and buried
-    // the radio ranking the backend already computed.
-    const sourceIndex = new Map(fetchedPool.map((t, i) => [t.id, i]));
+    // Blend: first (best) source rank + multi-seed consensus + capped affinity.
     const blend = (t: TrackInfo): number => {
-      const idx = sourceIndex.get(t.id) ?? fetchedPool.length;
+      const idx = firstIndex.get(t.id) ?? fetchedPool.length;
       const rankBonus = fetchedPool.length > 0 ? (1 - idx / fetchedPool.length) * 10 : 0;
+      const consensusBonus = Math.max(0, (seedHits.get(t.id) ?? 1) - 1) * 4;
       const affinityBonus = Math.min(20, Math.max(-10, tasteProfile.getAffinityScoreForTrack(t))) * 0.5;
-      return rankBonus + affinityBonus;
+      return rankBonus + consensusBonus + affinityBonus;
     };
     cleanList.sort((a, b) => blend(b) - blend(a));
 
-    return cleanList.slice(0, 15);
+    // Spread artists so autoplay never clumps 4-5 songs by the same artist back-to-back.
+    const spaced: TrackInfo[] = [];
+    const remaining = [...cleanList];
+    const recentArtists: string[] = currentTrack
+      ? [normalizeArtist(currentTrack.artist).toLowerCase()]
+      : [];
+    while (spaced.length < 15 && remaining.length > 0) {
+      let pickIdx = remaining.findIndex(t => {
+        const a = normalizeArtist(t.artist).toLowerCase();
+        return !a || !recentArtists.includes(a);
+      });
+      if (pickIdx < 0) pickIdx = 0;
+      const [picked] = remaining.splice(pickIdx, 1);
+      spaced.push(picked);
+      const pickedArtist = normalizeArtist(picked.artist).toLowerCase();
+      if (pickedArtist) {
+        recentArtists.push(pickedArtist);
+        if (recentArtists.length > 2) recentArtists.shift();
+      }
+    }
+
+    return spaced;
   }
 
   /**

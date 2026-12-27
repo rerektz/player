@@ -1,6 +1,21 @@
 import type { SearchAllResult, TrackInfo } from '../../types';
 import { tasteProfile, normalizeArtist, normalizeTitle } from './tasteProfile';
 
+// Fold diacritics and normalize Unicode so "Beyoncé" matches "beyonce" and CJK stays intact.
+const CJK_RE = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]/u;
+
+function foldText(s: string): string {
+  return s.toLowerCase().normalize('NFKD').replace(/\p{M}+/gu, '');
+}
+
+function tokenize(s: string): string[] {
+  return foldText(s)
+    .split(/[^\p{L}\p{N}]+/u)
+    .filter(tok =>
+      (tok.length >= 2 || CJK_RE.test(tok)) && tok !== 'feat' && tok !== 'ft' && tok !== 'featuring'
+    );
+}
+
 // Damerau-Levenshtein distance (add/remove/substitute + one adjacent transposition).
 function damerauLevenshtein(a: string, b: string): number {
   const m = a.length;
@@ -27,23 +42,24 @@ function damerauLevenshtein(a: string, b: string): number {
   return d[m][n];
 }
 
-// Bounded single-typo prefix check: only runs once per candidate (skipped when the
-// query's first char is nowhere near the candidate's), so long query lists stay cheap.
-function fuzzyPrefixMatch(query: string, candidate: string): boolean {
-  if (query.length < 2 || candidate.length < query.length) return false;
-  if (Math.abs(candidate.charCodeAt(0) - query.charCodeAt(0)) > 1) return false;
-  return damerauLevenshtein(query, candidate.slice(0, query.length)) <= 1;
+// Bounded single-typo match over token prefixes (handles transpositions and first-letter typos).
+function fuzzyTokenMatch(query: string, candidate: string): boolean {
+  if (query.length < 3 || candidate.length < 2) return false;
+  const slice = candidate.slice(0, Math.max(query.length, Math.min(candidate.length, query.length + 1)));
+  return damerauLevenshtein(query, slice.slice(0, query.length)) <= 1
+    || (Math.abs(candidate.length - query.length) <= 1 && damerauLevenshtein(query, candidate) <= 1);
 }
 
 export class SearchRanker {
   /**
-   * Cleans YouTube channel noise and re-ranks search results using user's affinity profile.
+   * Cleans YouTube channel noise and re-ranks search results using Unicode-aware relevance,
+   * studio preference, and capped user affinity.
    */
   public reRankSearchResults(
     rawResult: SearchAllResult,
     query: string
   ): SearchAllResult {
-    const cleanQuery = query.trim().toLowerCase();
+    const cleanQuery = foldText(query.trim());
 
     // 1. Clean track metadata
     const cleanTracks: TrackInfo[] = (rawResult.tracks || []).map(t => ({
@@ -52,13 +68,6 @@ export class SearchRanker {
       title: t.title.replace(/\s*[\(\[](Official\s*(Music\s*Video|Video|Audio|MV))\s*[\)\]]/gi, '').trim()
     }));
 
-    // 2. Score tracks by token-level relevance. Whole-string comparison against
-    // "artist title" queries scored ~0 for the CORRECT track (title "Yellow" never
-    // equals query "coldplay yellow"), letting taste affinity pick wrong songs.
-    const tokenize = (s: string): string[] =>
-      s.toLowerCase().split(/[^a-z0-9]+/).filter(tok =>
-        tok.length >= 2 && tok !== 'feat' && tok !== 'ft' && tok !== 'featuring'
-      );
     const qTokens = tokenize(cleanQuery);
     const qTokenSet = new Set(qTokens);
     // Variants the user did not ask for sink; asked-for variants stay neutral.
@@ -67,28 +76,36 @@ export class SearchRanker {
 
     const scoredTracks = cleanTracks.map((t, index) => {
       let score = 0;
-      const tNormTitle = normalizeTitle(t.title);
-      const tNormArtist = normalizeArtist(t.artist).toLowerCase();
-      const haystackRaw = `${t.title} ${t.artist}`.toLowerCase();
+      const tNormTitle = foldText(normalizeTitle(t.title));
+      const tNormArtist = foldText(normalizeArtist(t.artist));
+      const titleWords = tokenize(tNormTitle);
+      const artistWords = tokenize(tNormArtist);
+      const haystackRaw = foldText(`${t.title} ${t.artist}`);
 
-      // Per-token coverage: title hits beat artist hits; typo prefix earns a little.
+      // Per-token coverage: exact word > word prefix > substring > fuzzy typo (title & artist).
       let covered = 0;
       for (const tok of qTokens) {
-        if (tNormTitle.includes(tok)) { score += 14; covered++; }
-        else if (tNormArtist.includes(tok)) { score += 12; covered++; }
+        if (titleWords.includes(tok)) { score += 16; covered++; }
+        else if (artistWords.includes(tok)) { score += 14; covered++; }
+        else if (titleWords.some(w => w.startsWith(tok))) { score += 12; covered++; }
+        else if (artistWords.some(w => w.startsWith(tok))) { score += 10; covered++; }
+        else if (tNormTitle.includes(tok)) { score += 8; covered++; }
+        else if (tNormArtist.includes(tok)) { score += 6; covered++; }
         else if (wantedVariants.includes(tok) && haystackRaw.includes(tok)) { score += 14; covered++; }
-        else if (tok.length >= 3 && tNormTitle.split(/\s+/).some(w => fuzzyPrefixMatch(tok, w))) { score += 4; covered++; }
+        else if (titleWords.some(w => fuzzyTokenMatch(tok, w)) || artistWords.some(w => fuzzyTokenMatch(tok, w))) {
+          score += 5;
+          covered++;
+        }
       }
       if (qTokens.length > 0 && covered === qTokens.length) score += 30; // every query token found
 
       // Exact / phrase bonuses (kept bounded below full coverage)
-      if (tNormTitle === cleanQuery || tNormTitle === normalizeTitle(cleanQuery)) score += 30;
+      if (tNormTitle === cleanQuery || tNormTitle === foldText(normalizeTitle(cleanQuery))) score += 30;
       else if (cleanQuery.length >= 2 && tNormTitle.startsWith(cleanQuery)) score += 18;
       else if (cleanQuery.length >= 2 && tNormTitle.includes(cleanQuery)) score += 10;
 
       // The whole artist name appears inside the query (e.g. "coldplay yellow").
-      const artistTokens = tokenize(tNormArtist);
-      if (artistTokens.length > 0 && artistTokens.every(tok => qTokenSet.has(tok))) score += 25;
+      if (artistWords.length > 0 && artistWords.every(tok => qTokenSet.has(tok))) score += 25;
       else if (tNormArtist === cleanQuery) score += 25;
 
       // Unrequested variants (remix/live/karaoke/...) sink below the plain original.
@@ -97,6 +114,11 @@ export class SearchRanker {
         if (!wantedVariants.includes(v) && haystackRaw.includes(v)) penalty += 18;
       }
       score -= Math.min(36, penalty);
+
+      // Prefer studio/album tracks over bare uploads, and push out clips/long compilations.
+      if (t.album && penalty === 0) score += 4;
+      if (t.duration_secs > 0 && t.duration_secs < 30) score -= 8;
+      else if (t.duration_secs > 900) score -= 10;
 
       // Affinity is a tiebreak nudge only; it must never outrank text relevance.
       const affinity = tasteProfile.getAffinityScoreForTrack(t);
@@ -116,14 +138,20 @@ export class SearchRanker {
       name: normalizeArtist(a.name)
     }));
 
-    // Same token-coverage sort for the other result sections (stable on ties).
-    const byCoverage = <T,>(items: T[], text: (item: T) => string): T[] => {
-      if (qTokens.length === 0) return items;
+    // Same Unicode-aware coverage + exact/prefix boost for albums, artists, and playlists.
+    const byCoverage = <T,>(items: T[], primary: (item: T) => string, extra?: (item: T) => string): T[] => {
+      if (qTokens.length === 0 && cleanQuery.length === 0) return items;
       return items
         .map((item, index) => {
-          const hay = text(item).toLowerCase();
+          const p = foldText(primary(item));
+          const hay = extra ? `${p} ${foldText(extra(item))}` : p;
+          let s = 0;
+          if (cleanQuery.length > 0 && p === cleanQuery) s += 30;
+          else if (cleanQuery.length >= 2 && p.startsWith(cleanQuery)) s += 15;
           const hits = qTokens.filter(tok => hay.includes(tok)).length;
-          return { item, score: hits * 10 - index * 0.01 };
+          s += hits * 10;
+          if (qTokens.length > 0 && hits === qTokens.length) s += 20;
+          return { item, score: s - index * 0.01 };
         })
         .sort((a, b) => b.score - a.score)
         .map(s => s.item);
@@ -131,9 +159,9 @@ export class SearchRanker {
 
     return {
       tracks: scoredTracks.map(s => s.track),
-      albums: byCoverage(rawResult.albums || [], a => `${a.name} ${a.artist}`),
+      albums: byCoverage(rawResult.albums || [], a => a.name, a => a.artist),
       artists: byCoverage(cleanArtists, a => a.name),
-      playlists: byCoverage(rawResult.playlists || [], p => `${p.name} ${p.author ?? ''}`)
+      playlists: byCoverage(rawResult.playlists || [], p => p.name, p => p.author ?? '')
     };
   }
 }

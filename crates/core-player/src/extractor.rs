@@ -3162,27 +3162,43 @@ pub async fn get_home_feed(&self, recent_artists: Vec<String>, region: Option<St
         Ok(result)
     }
 
-    /// Fetches raw synced LRC string directly from LRCLIB.
-    pub async fn fetch_lrclib_raw_synced(&self, title: &str, artist: &str) -> Option<String> {
+    /// Fetches raw synced LRC string directly from LRCLIB, matching track duration when known.
+    pub async fn fetch_lrclib_raw_synced(&self, title: &str, artist: &str, duration_secs: u32) -> Option<String> {
         let mut url = url::Url::parse("https://lrclib.net/api/get").ok()?;
-        url.query_pairs_mut()
-            .append_pair("track_name", title)
-            .append_pair("artist_name", artist);
+        {
+            let mut pairs = url.query_pairs_mut();
+            pairs.append_pair("track_name", title).append_pair("artist_name", artist);
+            if duration_secs > 0 {
+                pairs.append_pair("duration", &duration_secs.to_string());
+            }
+        }
         let resp = self
             .http
             .get(url)
-            .header("User-Agent", "RMusic/1.0 (https://github.com/rmusic)")
+            .header("User-Agent", "RMusic/1.0 (https://github.com/rerektz/player)")
             .timeout(Duration::from_millis(2500))
             .send()
             .await
-            .ok()?;
+            .ok();
 
-        if resp.status().is_success() {
-            if let Ok(body) = resp.text().await {
-                if let Ok(json) = serde_json::from_str::<serde_json::Value>(&body) {
-                    if let Some(lrc) = json.get("syncedLyrics").and_then(|v| v.as_str()) {
-                        if !lrc.trim().is_empty() {
-                            return Some(lrc.to_string());
+        if let Some(resp) = resp {
+            if resp.status().is_success() {
+                if let Ok(body) = resp.text().await {
+                    if let Ok(json) = serde_json::from_str::<serde_json::Value>(&body) {
+                        let dur_ok = if duration_secs > 0 {
+                            json.get("duration")
+                                .and_then(|v| v.as_f64())
+                                .map(|d| (d - duration_secs as f64).abs() <= 6.0)
+                                .unwrap_or(true)
+                        } else {
+                            true
+                        };
+                        if dur_ok {
+                            if let Some(lrc) = json.get("syncedLyrics").and_then(|v| v.as_str()) {
+                                if !lrc.trim().is_empty() {
+                                    return Some(lrc.to_string());
+                                }
+                            }
                         }
                     }
                 }
@@ -3194,7 +3210,7 @@ pub async fn get_home_feed(&self, recent_artists: Vec<String>, region: Option<St
         let search_resp = self
             .http
             .get(search_url)
-            .header("User-Agent", "RMusic/1.0 (https://github.com/rmusic)")
+            .header("User-Agent", "RMusic/1.0 (https://github.com/rerektz/player)")
             .timeout(Duration::from_millis(2500))
             .send()
             .await
@@ -3203,13 +3219,7 @@ pub async fn get_home_feed(&self, recent_artists: Vec<String>, region: Option<St
         if search_resp.status().is_success() {
             if let Ok(body) = search_resp.text().await {
                 if let Ok(arr) = serde_json::from_str::<Vec<serde_json::Value>>(&body) {
-                    for item in arr.iter().take(3) {
-                        if let Some(lrc) = item.get("syncedLyrics").and_then(|v| v.as_str()) {
-                            if !lrc.trim().is_empty() {
-                                return Some(lrc.to_string());
-                            }
-                        }
-                    }
+                    return pick_best_lrclib_synced(&arr, duration_secs);
                 }
             }
         }
@@ -3228,7 +3238,7 @@ pub async fn get_home_feed(&self, recent_artists: Vec<String>, region: Option<St
     ) -> Option<String> {
         let clean_t = clean_song_title(title);
         if !clean_t.is_empty() {
-            if let Some(raw) = self.fetch_lrclib_raw_synced(&clean_t, artist).await {
+            if let Some(raw) = self.fetch_lrclib_raw_synced(&clean_t, artist, duration_secs).await {
                 return Some(raw);
             }
         }
@@ -3240,10 +3250,10 @@ pub async fn get_home_feed(&self, recent_artists: Vec<String>, region: Option<St
         None
     }
 
-    async fn fetch_lrclib_synced(&self, title: &str, artist: &str, _duration_secs: u32) -> Result<Vec<LyricLine>> {
+    async fn fetch_lrclib_synced(&self, title: &str, artist: &str, duration_secs: u32) -> Result<Vec<LyricLine>> {
         // LRCLIB only returns real timestamps here; plain fallback stays unsynced so
         // the UI never pretends an even line spread is real sync data.
-        if let Some(raw) = self.fetch_lrclib_raw_synced(title, artist).await {
+        if let Some(raw) = self.fetch_lrclib_raw_synced(title, artist, duration_secs).await {
             let parsed = parse_lrc_timestamps(&raw);
             if !parsed.is_empty() {
                 return Ok(parsed);
@@ -3252,6 +3262,30 @@ pub async fn get_home_feed(&self, recent_artists: Vec<String>, region: Option<St
 
         Ok(Vec::new())
     }
+}
+
+/// Select the LRCLIB search hit with non-empty `syncedLyrics` closest to `duration_secs`
+/// (rejecting versions more than 15s off when target duration is known).
+fn pick_best_lrclib_synced(items: &[serde_json::Value], duration_secs: u32) -> Option<String> {
+    let mut best: Option<(f64, String)> = None;
+    let mut fallback: Option<String> = None;
+    for item in items.iter().take(15) {
+        let Some(lrc) = item.get("syncedLyrics").and_then(|v| v.as_str()).filter(|s| !s.trim().is_empty()) else {
+            continue;
+        };
+        if duration_secs == 0 {
+            return Some(lrc.to_string());
+        }
+        if let Some(item_dur) = item.get("duration").and_then(|v| v.as_f64()).filter(|d| *d > 0.0) {
+            let diff = (item_dur - duration_secs as f64).abs();
+            if diff <= 15.0 && best.as_ref().map_or(true, |(bd, _)| diff < *bd) {
+                best = Some((diff, lrc.to_string()));
+            }
+        } else if fallback.is_none() {
+            fallback = Some(lrc.to_string());
+        }
+    }
+    best.map(|(_, s)| s).or(fallback)
 }
 
 pub fn parse_query_param(stream_url: &str, key: &str) -> Option<String> {
@@ -4179,5 +4213,26 @@ mod tests {
         let wrapper2 = ensure_embedded_botguard_in_dir(&dir).expect("idempotent second call");
         assert_eq!(wrapper, wrapper2);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pick_best_lrclib_synced_prefers_matching_duration() {
+        let items = vec![
+            serde_json::json!({ "duration": 260.0, "syncedLyrics": "[00:01.00] wrong video" }),
+            serde_json::json!({ "duration": 218.0, "syncedLyrics": "[00:01.00] close match" }),
+            serde_json::json!({ "duration": 216.5, "syncedLyrics": "[00:01.00] exact match" }),
+        ];
+        assert_eq!(
+            super::pick_best_lrclib_synced(&items, 216).as_deref(),
+            Some("[00:01.00] exact match")
+        );
+        // Rejects candidates more than 15s away when no closer match or durationless fallback exists.
+        let far_only = vec![serde_json::json!({ "duration": 300.0, "syncedLyrics": "[00:01.00] remix" })];
+        assert_eq!(super::pick_best_lrclib_synced(&far_only, 216), None);
+        // Unknown duration keeps first synced result.
+        assert_eq!(
+            super::pick_best_lrclib_synced(&items, 0).as_deref(),
+            Some("[00:01.00] wrong video")
+        );
     }
 }

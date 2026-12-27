@@ -192,6 +192,7 @@ pub struct DspFilterSource<I> {
     mid_states: Vec<BiquadState>,
     treble_states: Vec<BiquadState>,
     graphic_coeffs: [BiquadCoeffs; 10],
+    graphic_headroom: f64,
     graphic_states: Vec<Vec<BiquadState>>,
     cf_lp_l: f64,
     cf_lp_r: f64,
@@ -222,12 +223,146 @@ fn eq_coeffs_for(s: &DspSettings, sr: f64) -> (BiquadCoeffs, BiquadCoeffs, Biqua
     )
 }
 
-const GRAPHIC_FREQS: [f64; 10] = [31.0, 62.0, 125.0, 250.0, 500.0, 1000.0, 2000.0, 4000.0, 8000.0, 16000.0];
+// Octave-spaced graphic EQ modeled after ytm-rs (Välimäki & Liski 2017 least-squares cascade fit).
+const GRAPHIC_FREQS: [f64; 10] = [31.25, 62.5, 125.0, 250.0, 500.0, 1000.0, 2000.0, 4000.0, 8000.0, 16000.0];
+const GRAPHIC_Q: f64 = 1.0;
 
-fn graphic_coeffs_for(s: &DspSettings, sr: f64) -> [BiquadCoeffs; 10] {
-    std::array::from_fn(|i| {
-        calc_peaking(GRAPHIC_FREQS[i], s.eq_bands[i].clamp(-12.0, 12.0) as f64, std::f64::consts::SQRT_2, sr)
-    })
+fn graphic_bands_at(rate: f64) -> usize {
+    GRAPHIC_FREQS.iter().filter(|f| **f < rate * 0.45).count()
+}
+
+fn calc_graphic_band(i: usize, db_gain: f64, fs: f64) -> BiquadCoeffs {
+    if i >= graphic_bands_at(fs) || db_gain.abs() < 0.05 || fs <= 0.0 {
+        return BiquadCoeffs { b0: 1.0, b1: 0.0, b2: 0.0, a1: 0.0, a2: 0.0 };
+    }
+    let a = 10.0f64.powf(db_gain / 40.0);
+    let w0 = 2.0 * std::f64::consts::PI * GRAPHIC_FREQS[i] / fs;
+    let (sin, cos) = w0.sin_cos();
+    // Width-in-octaves RBJ form prevents high bands (8k/16k) from pinching near Nyquist.
+    let alpha = sin * ((2.0 * GRAPHIC_Q).recip().asinh() * w0 / sin).sinh();
+    let a0 = 1.0 + alpha / a;
+    BiquadCoeffs {
+        b0: (1.0 + alpha * a) / a0,
+        b1: -2.0 * cos / a0,
+        b2: (1.0 - alpha * a) / a0,
+        a1: -2.0 * cos / a0,
+        a2: (1.0 - alpha / a) / a0,
+    }
+}
+
+fn eq_phi(f: f64, rate: f64) -> f64 {
+    let s = (std::f64::consts::PI * f / rate).sin();
+    4.0 * s * s
+}
+
+impl BiquadCoeffs {
+    fn power(&self, phi: f64) -> f64 {
+        let half = |b0: f64, b1: f64, b2: f64| {
+            (b0 + b1 + b2).powi(2) - phi * (b0 * b1 + b1 * b2 + 4.0 * b0 * b2) + phi * phi * b0 * b2
+        };
+        half(self.b0, self.b1, self.b2) / half(1.0, self.a1, self.a2)
+    }
+}
+
+fn curve_db(coefs: &[BiquadCoeffs; 10], f: f64, rate: f64) -> f64 {
+    let phi = eq_phi(f, rate);
+    10.0 * coefs.iter().map(|c| c.power(phi)).product::<f64>().log10()
+}
+
+fn solve_10(mut a: [[f64; 10]; 10], mut b: [f64; 10], n: usize) -> [f64; 10] {
+    for c in 0..n {
+        let p = (c..n)
+            .max_by(|&i, &j| a[i][c].abs().total_cmp(&a[j][c].abs()))
+            .unwrap_or(c);
+        a.swap(c, p);
+        b.swap(c, p);
+        if a[c][c].abs() < 1e-12 {
+            continue;
+        }
+        for r in c + 1..n {
+            let k = a[r][c] / a[c][c];
+            let pivot = a[c];
+            for (x, pv) in a[r][c..n].iter_mut().zip(&pivot[c..n]) {
+                *x -= k * pv;
+            }
+            b[r] -= k * b[c];
+        }
+    }
+    let mut x = [0.0; 10];
+    for c in (0..n).rev() {
+        if a[c][c].abs() < 1e-12 {
+            continue;
+        }
+        x[c] = (b[c] - (c + 1..n).map(|j| a[c][j] * x[j]).sum::<f64>()) / a[c][c];
+    }
+    x
+}
+
+fn fit_graphic_gains(sliders: &[f32; 10], rate: f64) -> [f64; 10] {
+    const PROTOTYPE_DB: f64 = 17.0;
+    const SLIDER_WEIGHT: f64 = 30.0;
+    const CAP: f64 = 36.0;
+    let n = graphic_bands_at(rate);
+    if n == 0 || sliders.iter().all(|g| g.abs() < 0.05) {
+        return [0.0; 10];
+    }
+    let point = |k: usize| {
+        let (i, j) = (k / 2, k.div_ceil(2));
+        ((GRAPHIC_FREQS[i] * GRAPHIC_FREQS[j]).sqrt(), (sliders[i] + sliders[j]) as f64 / 2.0)
+    };
+    let mut at = [PROTOTYPE_DB; 10];
+    let mut out = [0.0; 10];
+    for _ in 0..3 {
+        let (mut a, mut b) = ([[0.0; 10]; 10], [0.0; 10]);
+        let coefs: [BiquadCoeffs; 10] = std::array::from_fn(|m| calc_graphic_band(m, at[m], rate));
+        for k in 0..2 * n - 1 {
+            let (f, t) = point(k);
+            let (w, phi) = (if k % 2 == 0 { SLIDER_WEIGHT } else { 1.0 }, eq_phi(f, rate));
+            let row: [f64; 10] = std::array::from_fn(|m| {
+                if m < n {
+                    10.0 * coefs[m].power(phi).log10() / at[m]
+                } else {
+                    0.0
+                }
+            });
+            for i in 0..n {
+                b[i] += w * row[i] * t;
+                for j in 0..n {
+                    a[i][j] += w * row[i] * row[j];
+                }
+            }
+        }
+        let x = solve_10(a, b, n);
+        for m in 0..n {
+            out[m] = x[m].clamp(-CAP, CAP);
+            at[m] = x[m].abs().clamp(1.0, CAP);
+        }
+    }
+    out
+}
+
+fn graphic_coeffs_and_headroom(s: &DspSettings, sr: f64) -> ([BiquadCoeffs; 10], f64) {
+    let clamped: [f32; 10] = std::array::from_fn(|i| s.eq_bands[i].clamp(-12.0, 12.0));
+    if clamped.iter().all(|g| g.abs() < 0.05) || sr <= 0.0 {
+        return (
+            [BiquadCoeffs { b0: 1.0, b1: 0.0, b2: 0.0, a1: 0.0, a2: 0.0 }; 10],
+            1.0,
+        );
+    }
+    let fitted = fit_graphic_gains(&clamped, sr);
+    let coefs: [BiquadCoeffs; 10] = std::array::from_fn(|i| calc_graphic_band(i, fitted[i], sr));
+    // Measure exact composite curve peak instead of naive max_boost * 0.5 so EQ keeps its punch.
+    let mut peak_db = 0.0f64;
+    for k in 0..=120 {
+        let f = 15.0 * (sr / 30.0).powf(k as f64 / 120.0);
+        peak_db = peak_db.max(curve_db(&coefs, f, sr));
+    }
+    let headroom = if peak_db > 0.1 {
+        10.0f64.powf(-(peak_db.min(12.0) + 0.1) / 20.0)
+    } else {
+        1.0
+    };
+    (coefs, headroom)
 }
 
 impl<I> DspFilterSource<I>
@@ -240,7 +375,7 @@ where
         let sr64 = sr.max(1.0) as f64;
         let s = *dsp_settings.lock().unwrap_or_else(|e| e.into_inner());
         let (bass_coeffs, mid_coeffs, treble_coeffs) = eq_coeffs_for(&s, sr64);
-        let graphic_coeffs = graphic_coeffs_for(&s, sr64);
+        let (graphic_coeffs, graphic_headroom) = graphic_coeffs_and_headroom(&s, sr64);
         let rc = 1.0 / (2.0 * std::f64::consts::PI * 700.0);
         let dt = 1.0 / sr64;
         let cf_alpha = dt / (rc + dt);
@@ -265,6 +400,7 @@ where
             mid_states: vec![BiquadState::default(); ch],
             treble_states: vec![BiquadState::default(); ch],
             graphic_coeffs,
+            graphic_headroom,
             graphic_states: (0..10).map(|_| vec![BiquadState::default(); ch]).collect(),
             cf_lp_l: 0.0,
             cf_lp_r: 0.0,
@@ -362,7 +498,9 @@ where
                     self.bass_coeffs = b;
                     self.mid_coeffs = m;
                     self.treble_coeffs = t;
-                    self.graphic_coeffs = graphic_coeffs_for(&self.current_settings, sr64);
+                    let (gc, gh) = graphic_coeffs_and_headroom(&self.current_settings, sr64);
+                    self.graphic_coeffs = gc;
+                    self.graphic_headroom = gh;
                     let xfade = self.current_settings.crossfade_seconds;
                     let fade_out_secs = if xfade >= 0.05 { xfade } else { 0.04 };
                     self.fade_out_total_frames = (self.sample_rate * fade_out_secs).round() as usize;
@@ -398,26 +536,21 @@ where
         if ch < self.channels {
             let mut s64 = sample as f64;
 
-            // Optional auto-headroom scales EQ boosts (not Preamp) so Preamp remains genuine gain control
+            // Optional auto-headroom attenuates only the composite curve's true excess peak
+            // so balanced EQ curves keep full perceived punch while heavy boosts never clip.
             if self.current_settings.auto_headroom && (is_eq_active || is_graphic_active) {
-                let max_boost = if is_eq_active {
-                    self.current_settings
+                let mut headroom = if is_graphic_active { self.graphic_headroom } else { 1.0 };
+                if is_eq_active {
+                    let max_shelf = self.current_settings
                         .bass_db
                         .max(self.current_settings.mid_db)
                         .max(self.current_settings.treble_db)
-                        .max(0.0)
-                } else {
-                    0.0
+                        .max(0.0);
+                    if max_shelf > 0.05 {
+                        headroom *= 10.0f64.powf(-((max_shelf as f64) * 0.5).min(6.0) / 20.0);
+                    }
                 }
-                .max(if is_graphic_active {
-                    self.current_settings.eq_bands.iter().copied().fold(0.0f32, f32::max)
-                } else {
-                    0.0
-                });
-                if max_boost > 0.05 {
-                    let headroom = 10.0f64.powf(-((max_boost as f64) * 0.5).min(6.0) / 20.0);
-                    s64 *= headroom;
-                }
+                s64 *= headroom;
             }
 
             if is_eq_active {
@@ -899,6 +1032,23 @@ mod tests {
         for pair in samples.chunks_exact(2) {
             assert!((pair[0] - pair[1]).abs() < 1e-6, "Stereo-linked gain must preserve L/R balance");
         }
+    }
+
+    #[test]
+    fn dsp_graphic_eq_curve_matches_sliders() {
+        let sliders = [6.0, 4.0, 1.0, -2.0, 0.0, 1.5, 3.0, 4.0, 2.0, 0.0];
+        let s = DspSettings { eq_bands: sliders, ..DspSettings::default() };
+        let (coefs, headroom) = super::graphic_coeffs_and_headroom(&s, 48_000.0);
+        for (i, &target) in sliders.iter().enumerate() {
+            let actual = super::curve_db(&coefs, super::GRAPHIC_FREQS[i], 48_000.0);
+            assert!(
+                (actual - target as f64).abs() < 0.6,
+                "band {} ({} Hz): expected {target} dB, got {actual:.2} dB",
+                i,
+                super::GRAPHIC_FREQS[i]
+            );
+        }
+        assert!(headroom < 1.0 && headroom > 0.35, "headroom should tame peak without killing gain: {headroom}");
     }
 
 }

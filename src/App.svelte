@@ -633,22 +633,17 @@
   function syncRustQueue() {
     saveQueue();
     if (tracks.length > 0) {
-      const ct = currentTrack;
-      const q = ct
-        ? [ct.id, ...tracks.filter(t => t.id !== ct.id).map(t => t.id)]
-        : tracks.map(t => t.id);
-      invoke('set_queue', { videoIds: q }).catch(() => {});
+      invoke('set_queue', { videoIds: tracks.map(t => t.id) }).catch(() => {});
+      if (currentTrack?.id) {
+        invoke('queue_mark_current', { videoId: currentTrack.id }).catch(() => {});
+      }
     }
   }
 
-  function prefetchNextTrack(nextTrack: TrackInfo, nextIdx: number) {
+  function prefetchNextTrack(nextTrack: TrackInfo, _nextIdx: number) {
     if (!nextTrack || !nextTrack.id) return;
-    // 1. Send upcoming queue slice starting with currentTrack so Rust next_after(&current.video_id) resolves nextTrack.id
-    const upcomingSlice = [currentTrack?.id, ...tracks.slice(nextIdx, nextIdx + 8).map(t => t.id)].filter(Boolean) as string[];
-    if (upcomingSlice.length > 0) {
-      invoke('set_queue', { videoIds: upcomingSlice }).catch(() => {});
-    }
-    // 2. Pre-fetch stream URL and pre-buffer audio chunk to disk cache (0s delay transition)
+    // Do NOT overwrite Rust's full queue with a truncated slice — that wiped repeat mode and current index.
+    // 1. Pre-fetch stream URL and pre-buffer next audio chunk (0s delay transition)
     invoke('prefetch_track', { videoId: nextTrack.id }).catch(() => {});
     // 3. Preload lyrics in background
     invoke<TrackLyrics>('fetch_track_lyrics', {
@@ -2058,13 +2053,7 @@
       invoke('set_volume', { volume: 0 }).catch(() => {});
     }
 
-    // Warm the resolved CDN URL for every play entry point, not only playSingle.
-    // The actual playback request still owns errors and can refresh expired URLs.
-    void invoke('pre_resolve_stream', { videoId: selected.id }).catch(() => {});
-
-    // Manual selection defines the queue's current slot for the next natural end.
-    invoke('queue_mark_current', { videoId: selected.id }).catch(() => {});
-
+    // Start play_track directly without a competing duplicate pre_resolve_stream request.
     const streamPromise = withRetry<ResolvedStream>(
       () => invoke<ResolvedStream>('play_track', { videoId: selected.id }),
       {
@@ -2080,7 +2069,7 @@
       }
     );
 
-    // Non-blocking bookkeeping while Rust resolves/buffers the audio stream
+    // Sync full playlist order once (preserves repeat mode and keeps track positions intact).
     syncRustQueue();
     if (prevTrack && prevPos > 0) {
       if (prevPos < 15) {
@@ -2122,14 +2111,6 @@
         syncHistoryToCloud(selected);
       }
       savePlaybackSession(true);
-
-      // Zero-Delay Preload: notify background Rust preloader of upcoming tracks
-      if (tracks.length > 0) {
-        const upcomingSlice = [selected.id, ...tracks.slice(queueIndex + 1, queueIndex + 8).map(t => t.id)];
-        if (upcomingSlice.length > 0) {
-          invoke('set_queue', { videoIds: upcomingSlice }).catch(() => {});
-        }
-      }
     } catch (err: any) {
       if (reqId !== playRequestId) return;
       console.error('[play_track]', err);
@@ -2451,6 +2432,10 @@
     try {
       const videoId = await invoke<string | null>('queue_next', { currentVideoId: ct });
       if (videoId == null) return null;
+      // Prefer the immediate next slot when the playlist contains duplicate track IDs.
+      if (queueIndex >= 0 && queueIndex + 1 < tracks.length && tracks[queueIndex + 1]?.id === videoId) {
+        return queueIndex + 1;
+      }
       const idx = tracks.findIndex(t => t.id === videoId);
       return idx >= 0 ? idx : null;
     } catch {

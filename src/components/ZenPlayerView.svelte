@@ -18,6 +18,7 @@
     isRomanizeEnabled,
     toggleRomanize,
     getLyricsOffset,
+    adjustLyricsOffset,
     subscribeLyricsOffset,
     findActiveLyricIndex,
     type TranslationLang
@@ -234,18 +235,34 @@
     return `${m}:${s < 10 ? '0' : ''}${s}`;
   }
 
+  function adjustOffset(delta: number) {
+    if (currentTrack?.id) {
+      lyricsOffset = adjustLyricsOffset(currentTrack.id, delta);
+    }
+  }
+
+  function scrollLyricToCenter(idx: number, smooth: boolean) {
+    if (!lyricsContainerEl || idx < 0) return;
+    const activeEl = lyricsContainerEl.children[idx] as HTMLElement | undefined;
+    if (!activeEl) return;
+    const targetTop = activeEl.offsetTop - lyricsContainerEl.clientHeight / 2 + activeEl.clientHeight / 2;
+    lyricsContainerEl.scrollTo({
+      top: Math.max(0, targetTop),
+      behavior: smooth ? 'smooth' : 'auto'
+    });
+  }
+
   // Active lyric index (binary search; position is frame-interpolated)
   let activeLyricIndex = $derived(findActiveLyricIndex(lyrics?.lines || [], lyricPos, lyricsOffset));
 
-  // Auto scroll lyrics with Apple Music centered focal point.
-  // Guard per-index: only scroll when the active line actually changes.
+  // Auto-center inside the lyrics container without scrolling outer viewport.
   let lastScrolledLyricIndex = -1;
   $effect(() => {
     const idx = activeLyricIndex;
     if (idx >= 0 && lyricsContainerEl && !userScrollingLyrics && idx !== lastScrolledLyricIndex) {
+      const smooth = lastScrolledLyricIndex >= 0;
       lastScrolledLyricIndex = idx;
-      const activeEl = lyricsContainerEl.children[idx] as HTMLElement;
-      activeEl?.scrollIntoView({ behavior: 'auto', block: 'center' });
+      scrollLyricToCenter(idx, smooth);
     }
   });
 
@@ -253,6 +270,7 @@
   $effect(() => {
     void lyrics;
     lastScrolledLyricIndex = -1;
+    zenTranslations = [];
   });
 
   onMount(() => {
@@ -313,20 +331,23 @@
 <!-- RMUSIC FULLSCREEN IMMERSION CONTAINER -->
 <!-- svelte-ignore a11y_no_static_element_interactions -->
 <div
-  class="fixed inset-0 z-[55] flex flex-col bg-black text-white select-none overflow-hidden transition-[transform,opacity,border-radius] duration-[240ms] ease-[cubic-bezier(0.32,0.72,0,1)] {isClosing ? 'opacity-0 translate-y-[36vh] scale-[0.86] rounded-[24px] pointer-events-none' : 'animate-zen-open'}"
+  class="fixed inset-0 z-[55] flex flex-col bg-[#09090d] text-white select-none overflow-hidden transition-[transform,opacity,border-radius] duration-[240ms] ease-[cubic-bezier(0.32,0.72,0,1)] {isClosing ? 'opacity-0 translate-y-[36vh] scale-[0.86] rounded-[24px] pointer-events-none' : 'animate-zen-open'}"
   style="transform-origin: 50% calc(100% - 46px);"
   onmousemove={handleMouseMove}
 >
-  <!-- FULL-BLEED BLURRED ARTWORK ATMOSPHERE (No Fake Color Blobs) -->
-  {#if currentTrack?.thumbnail_url}
-    {#key currentTrack.id}
-      <div
-        class="absolute inset-0 bg-cover bg-center filter blur-[64px] scale-125 opacity-30 saturate-150 pointer-events-none animate-backdrop-fade"
-        style="background-image: url('{currentTrack.thumbnail_url}'); animation-duration: 500ms;"
-      ></div>
-    {/key}
-  {/if}
-  <div class="absolute inset-0 bg-gradient-to-t from-black/92 via-black/68 to-black/80 pointer-events-none"></div>
+  <!-- FULL-BLEED BLURRED ARTWORK ATMOSPHERE (Clipped wrapper; no opacity-override keyframes) -->
+  <div class="absolute inset-0 overflow-hidden pointer-events-none bg-[#09090d]" aria-hidden="true">
+    {#if currentTrack?.thumbnail_url}
+      {#key currentTrack.id}
+        <div
+          class="absolute -inset-12 bg-cover bg-center filter blur-[52px] opacity-[0.26] saturate-125 transition-opacity duration-500"
+          style="background-image: url('{currentTrack.thumbnail_url}');"
+        ></div>
+      {/key}
+    {/if}
+    <div class="absolute inset-0 bg-black/52"></div>
+    <div class="absolute inset-0 bg-gradient-to-t from-[#09090d] via-black/40 to-[#09090d]/78"></div>
+  </div>
 
   <!-- TOP BAR: MINIMAL GLASS CONTROLS (Auto-hides on idle) -->
   <div class="relative z-30 flex items-center justify-between px-6 lg:px-12 pt-6 transition-opacity duration-300 {showControls || showZenMenu ? 'opacity-100' : 'opacity-0 pointer-events-none'}">
@@ -417,6 +438,32 @@
                   {label}
                 </button>
               {/each}
+            </div>
+          </div>
+
+          <div class="h-px bg-white/[0.06]"></div>
+
+          <div class="flex items-center justify-between px-1.5">
+            <span class="text-[11px] font-medium text-muted-fg">Sync</span>
+            <div class="flex items-center gap-1 rounded-full bg-white/[0.06] p-0.5">
+              <button
+                type="button"
+                onclick={() => adjustOffset(-0.5)}
+                class="w-6 h-5 rounded-full text-[12px] font-semibold text-white/80 hover:bg-white/[0.1] hover:text-white cursor-pointer"
+                title="Lyrics earlier (-0.5s)"
+              >−</button>
+              <button
+                type="button"
+                onclick={() => adjustOffset(-lyricsOffset)}
+                class="min-w-[44px] text-center text-[10.5px] font-mono tabular-nums text-white/85 hover:text-white cursor-pointer"
+                title="Reset lyrics offset"
+              >{lyricsOffset > 0 ? `+${lyricsOffset.toFixed(1)}s` : `${lyricsOffset.toFixed(1)}s`}</button>
+              <button
+                type="button"
+                onclick={() => adjustOffset(0.5)}
+                class="w-6 h-5 rounded-full text-[12px] font-semibold text-white/80 hover:bg-white/[0.1] hover:text-white cursor-pointer"
+                title="Lyrics later (+0.5s)"
+              >+</button>
             </div>
           </div>
 
@@ -515,7 +562,7 @@
           bind:this={lyricsContainerEl}
           onwheel={handleLyricsUserScroll}
           ontouchstart={handleLyricsUserScroll}
-          class="flex-1 overflow-y-auto no-scrollbar py-24 lg:py-28 px-4 text-center lg:text-left mask-fade {
+          class="relative flex-1 overflow-y-auto no-scrollbar py-[32vh] px-4 text-center lg:text-left mask-fade {
             zenScale === 'compact'
               ? 'space-y-4 sm:space-y-5'
               : zenScale === 'normal'
@@ -607,8 +654,7 @@
           type="button"
           onclick={() => {
             userScrollingLyrics = false;
-            const activeEl = lyricsContainerEl?.children[activeLyricIndex] as HTMLElement;
-            activeEl?.scrollIntoView({ behavior: 'auto', block: 'center' });
+            scrollLyricToCenter(activeLyricIndex, true);
           }}
           class="absolute bottom-4 right-4 z-20 px-3.5 py-1.5 rounded-full bg-white/20 hover:bg-white/30 border border-white/20 backdrop-blur-xl text-xs font-semibold text-white flex items-center gap-1.5 shadow-xl transition-[background-color,color,transform,opacity,width,height]"
         >

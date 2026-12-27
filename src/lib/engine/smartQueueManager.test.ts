@@ -71,3 +71,31 @@ describe('taste score bounds', () => {
     expect(topArtists).toContain('Loved Artist');
   });
 });
+
+describe('multi-seed radio blending & artist spread', () => {
+  it('boosts consensus tracks across seeds and prevents same-artist clumping', async () => {
+    const mgr = new SmartQueueManager();
+    const current = track({ id: 's1', title: 'Seed 1', artist: 'Artist A' });
+    const prev = track({ id: 's2', title: 'Seed 2', artist: 'Artist B' });
+    mgr.logTrackCompleted(prev);
+
+    const invoke = async <T>(_cmd: string, args?: any): Promise<T> => {
+      if (args?.videoId === 's1') {
+        return [
+          track({ id: 'a1', title: 'Track A1', artist: 'Artist A' }),
+          track({ id: 'a2', title: 'Track A2', artist: 'Artist A' }),
+          track({ id: 'shared', title: 'Shared Bridge', artist: 'Artist C' }),
+        ] as T;
+      }
+      return [
+        track({ id: 'd1', title: 'Track D1', artist: 'Artist D' }),
+        track({ id: 'shared', title: 'Shared Bridge', artist: 'Artist C' }),
+      ] as T;
+    };
+
+    const next = await mgr.getNextMultiSeedRadio(invoke, current, [current]);
+    expect(next[0].id).toBe('shared');
+    // Artist A must not appear back-to-back right after current track (also Artist A).
+    expect(next[1].artist).not.toBe('Artist A');
+  });
+});
