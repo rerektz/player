@@ -10,7 +10,7 @@
   import ConfirmDialog from './ConfirmDialog.svelte';
   import Icon from './Icon.svelte';
 
-  let appVersion = $state('0.6.6');
+  let appVersion = $state('0.6.8');
   let checkingUpdate = $state(false);
   let foundUpdate = $state<UpdateInfo | null>(null);
   let updateStatus = $state('');

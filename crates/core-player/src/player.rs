@@ -284,6 +284,7 @@ async fn fetch_range_chunk_with_len(
     let range_hdr = format!("bytes={start}-{end}");
     let mut last_err = None;
     for retry in 0..3 {
+        const IOS_PRODUCER_UA: &str = "com.google.ios.youtubeproducer/0.147.945 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)";
         let mut resp = client
             .get(url)
             .header("Range", &range_hdr)
@@ -291,6 +292,16 @@ async fn fetch_range_chunk_with_len(
             .timeout(Duration::from_secs(10))
             .send()
             .await;
+
+        if resp.as_ref().map_or(true, |r| r.status() == reqwest::StatusCode::FORBIDDEN) {
+            resp = client
+                .get(url)
+                .header("Range", &range_hdr)
+                .header("User-Agent", IOS_PRODUCER_UA)
+                .timeout(Duration::from_secs(10))
+                .send()
+                .await;
+        }
 
         if resp.as_ref().map_or(true, |r| r.status() == reqwest::StatusCode::FORBIDDEN) {
             resp = client
@@ -594,7 +605,7 @@ impl Preloader {
                 let mut resp = client.get(&current_stream_url)
                     .header("Range", &range_header)
                     .header("User-Agent", ios_ua)
-                    .timeout(std::time::Duration::from_secs(20))
+                    .timeout(std::time::Duration::from_secs(10))
                     .send()
                     .await;
 
@@ -602,7 +613,7 @@ impl Preloader {
                     resp = client.get(&current_stream_url)
                         .header("Range", &range_header)
                         .header("User-Agent", default_ua)
-                        .timeout(std::time::Duration::from_secs(20))
+                        .timeout(std::time::Duration::from_secs(10))
                         .send()
                         .await;
                 }
@@ -615,7 +626,7 @@ impl Preloader {
                         resp = client.get(&current_stream_url)
                             .header("Range", &range_header)
                             .header("User-Agent", ios_ua)
-                            .timeout(std::time::Duration::from_secs(20))
+                            .timeout(std::time::Duration::from_secs(10))
                             .send()
                             .await;
                     }
@@ -629,7 +640,7 @@ impl Preloader {
                             break;
                         }
                         if status == reqwest::StatusCode::OK && start_byte == 0 {
-                            if let Ok(b) = r.bytes().await {
+                            if let Ok(Ok(b)) = tokio::time::timeout(std::time::Duration::from_secs(20), r.bytes()).await {
                                 if !b.is_empty() {
                                     full_buf = b.to_vec();
                                     success = true;
@@ -646,12 +657,13 @@ impl Preloader {
                                     }
                                 }
                             }
-                            match r.bytes().await {
-                                Ok(b) => {
+                            match tokio::time::timeout(std::time::Duration::from_secs(12), r.bytes()).await {
+                                Ok(Ok(b)) => {
                                     chunk_bytes = Some(b);
                                     break;
                                 }
-                                Err(e) => last_err = Some(e.to_string()),
+                                Ok(Err(e)) => last_err = Some(e.to_string()),
+                                Err(_) => last_err = Some("Sequential chunk body timeout".into()),
                             }
                         } else {
                             last_err = Some(format!("HTTP status {status}"));
@@ -2369,6 +2381,8 @@ impl StreamPlayer {
         if let Some(prev) = self.active_progressive.lock().unwrap_or_else(|e| e.into_inner()).take() {
             prev.mark_failed("Recovery: reopening stream".to_string());
         }
+        // Invalidate stale URL cache before reopening so attempt 1 gets a fresh CDN URL.
+        self.extractor.invalidate_stream_cache(video_id).await;
         self.is_buffering.store(true, Ordering::SeqCst);
         let result = self.play_track(video_id).await;
         self.recovery_active.store(false, Ordering::SeqCst);

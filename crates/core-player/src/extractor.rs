@@ -1392,17 +1392,18 @@ impl YtMusicExtractor {
     pub fn clean_video_track_title(raw_title: &str, channel_name: &str) -> (String, String) {
     static NOISE_REGEXES: LazyLock<Vec<regex::Regex>> = LazyLock::new(|| {
         [
-            r"(?i)\s*[\(\[]\s*(official\s*)?(music\s*)?video\s*[\)\]]",
-            r"(?i)\s*[\(\[]\s*official\s*audio\s*[\)\]]",
-            r"(?i)\s*[\(\[]\s*(official\s*)?lyric(s)?\s*(video)?\s*[\)\]]",
-            r"(?i)\s*[\(\[]\s*video\s*klip\s*[\)\]]",
-            r"(?i)\s*[\(\[]\s*clip\s*officiel\s*[\)\]]",
-            r"(?i)\s*[\(\[]\s*visualizer\s*[\)\]]",
-            r"(?i)\s*[\(\[]\s*audio\s*[\)\]]",
-            r"(?i)\s*[\(\[]\s*mv\s*[\)\]]",
-            r"(?i)\s*[\(\[]\s*hd\s*[\)\]]",
-            r"(?i)\s*[\(\[]\s*4k\s*[\)\]]",
-            r"(?i)\s*[\(\[]\s*hq\s*[\)\]]",
+            r"(?i)\s*[\(\[【（]\s*(official\s*)?(music\s*)?video\s*[\)\]】）]",
+            r"(?i)\s*[\(\[【（]\s*official\s*audio\s*[\)\]】）]",
+            r"(?i)\s*[\(\[【（]\s*(official\s*)?lyric(s)?\s*(video)?\s*[\)\]】）]",
+            r"(?i)\s*[\(\[【（]\s*video\s*klip\s*[\)\]】）]",
+            r"(?i)\s*[\(\[【（]\s*clip\s*officiel\s*[\)\]】）]",
+            r"(?i)\s*[\(\[【（]\s*(official\s*)?visualizer\s*[\)\]】）]",
+            r"(?i)\s*[\(\[【（]\s*audio\s*[\)\]】）]",
+            r"(?i)\s*[\(\[【（]\s*(official\s*)?mv\s*[\)\]】）]",
+            r"(?i)\s*[\(\[【（]\s*hd\s*[\)\]】）]",
+            r"(?i)\s*[\(\[【（]\s*4k\s*[\)\]】）]",
+            r"(?i)\s*[\(\[【（]\s*hq\s*[\)\]】）]",
+            r"(?i)\s*(?:\||//)\s*official\s*(music\s*video|video|audio|mv|visualizer)\s*$",
         ]
         .iter()
         .filter_map(|p| regex::Regex::new(p).ok())
@@ -4326,6 +4327,22 @@ mod tests {
         assert_eq!(
             super::pick_best_lrclib_synced(&items, 0).as_deref(),
             Some("[00:01.00] wrong video")
+        );
+    }
+
+    #[test]
+    fn clean_video_track_title_strips_youtube_and_cjk_noise() {
+        assert_eq!(
+            YtMusicExtractor::clean_video_track_title("David Guetta - I Don't Wanna Wait (Official Music Video) [4K]", "David Guetta - Topic"),
+            ("I Don't Wanna Wait".to_string(), "David Guetta".to_string())
+        );
+        assert_eq!(
+            YtMusicExtractor::clean_video_track_title("IRIS OUT 【Official MV】", "Kenshi Yonezu - Topic"),
+            ("IRIS OUT".to_string(), "Kenshi Yonezu".to_string())
+        );
+        assert_eq!(
+            YtMusicExtractor::clean_video_track_title("Night Dancer | Official Visualizer", "imase"),
+            ("Night Dancer".to_string(), "imase".to_string())
         );
     }
 }
