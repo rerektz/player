@@ -2,9 +2,9 @@ import { invoke } from '@tauri-apps/api/core';
 import type { TrackInfo, TrackLyrics, ResolvedStream } from '../types';
 import { humanizeError, withRetry } from './errors';
 
-export function openTrack(videoId: string, signal: AbortSignal, onRetry: () => void) {
+export function openTrack(videoId: string, signal: AbortSignal, onRetry: () => void, startSecs = 0) {
   return withRetry<ResolvedStream>(
-    () => invoke<ResolvedStream>('play_track', { videoId }),
+    () => invoke<ResolvedStream>('play_track', { videoId, startSecs }),
     {
       attempts: 2,
       baseDelayMs: 350,

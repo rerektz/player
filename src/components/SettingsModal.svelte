@@ -9,8 +9,9 @@
   import { errorMessage } from '../lib/errors';
   import ConfirmDialog from './ConfirmDialog.svelte';
   import Icon from './Icon.svelte';
+  import { accents, resolveAccent } from '../colorExtractor';
 
-  let appVersion = $state('0.6.9');
+  let appVersion = $state('0.6.10');
   let checkingUpdate = $state(false);
   let foundUpdate = $state<UpdateInfo | null>(null);
   let updateStatus = $state('');
@@ -260,21 +261,27 @@
     }
   }
 
+  let pendingSave = Promise.resolve();
   async function save() {
     currentSettings.crossfade_seconds = Number(currentSettings.crossfade_seconds) || 0;
     currentSettings.prefetch_seconds = Number(currentSettings.prefetch_seconds) || 15;
     currentSettings.max_cache_mb = Number(currentSettings.max_cache_mb) || 1024;
     currentSettings.ui_scale = Number(currentSettings.ui_scale) || 100;
-    onUpdateSettings(currentSettings);
-    try {
-      await invoke('update_app_settings', { settings: currentSettings });
-      await invoke('sync_player_settings', {
-        audioQuality: resolveStreamingQuality(currentSettings.streaming_quality, currentSettings.mobile_streaming_quality || 'medium'),
-        autoPrefetch: currentSettings.prefetch_next
-      });
-    } catch (e) {
-      console.error(e);
-    }
+    const snapshot = $state.snapshot(currentSettings);
+    const syncAudio = settings.streaming_quality !== snapshot.streaming_quality
+      || settings.mobile_streaming_quality !== snapshot.mobile_streaming_quality
+      || settings.prefetch_next !== snapshot.prefetch_next;
+    onUpdateSettings(snapshot);
+    pendingSave = pendingSave.then(async () => {
+      await invoke('update_app_settings', { settings: snapshot });
+      if (syncAudio) {
+        await invoke('sync_player_settings', {
+          audioQuality: resolveStreamingQuality(snapshot.streaming_quality, snapshot.mobile_streaming_quality || 'medium'),
+          autoPrefetch: snapshot.prefetch_next
+        });
+      }
+    }).catch(e => onShowToast(errorMessage(e, 'saving settings')));
+    await pendingSave;
   }
 
   async function handleClearStreamCache() {
@@ -369,9 +376,9 @@
     }
   }}
 >
-  <div class="flex flex-col w-full sm:max-w-2xl md:max-w-4xl h-full sm:h-[88vh] md:h-[82vh] rounded-none sm:rounded-3xl bg-black sm:bg-modal/96 sm:backdrop-blur-3xl border-none sm:ring-1 sm:ring-white/[0.1] shadow-2xl overflow-hidden text-white">
+  <div class="flex flex-col w-full sm:max-w-2xl md:max-w-4xl h-full sm:h-[88vh] md:h-[82vh] rounded-none sm:rounded-3xl theme-surface border-none sm:ring-1 sm:ring-white/[0.1] shadow-2xl overflow-hidden text-white">
     <!-- BITCHORD HEADER -->
-    <div class="flex flex-col px-4 sm:px-6 pt-[calc(var(--safe-top,0px)+0.75rem)] pb-3 border-b border-white/[0.06] shrink-0 bg-black sm:bg-transparent gap-2">
+    <div class="flex flex-col px-4 sm:px-6 pt-[calc(var(--safe-top,0px)+0.75rem)] pb-3 border-b border-white/[0.06] shrink-0 bg-transparent gap-2">
       {#if mobileSubPage}
         <div class="flex items-center justify-between gap-2">
           <div class="flex items-center gap-2.5 min-w-0">
@@ -384,7 +391,7 @@
               <Icon name="chevron-left" size={18} />
             </button>
             <h2 class="font-bold text-lg sm:text-xl text-white tracking-tight truncate">
-              {mobileSubPage === 'sources' ? 'Sources' : mobileSubPage === 'wifi_quality' ? 'Wi-Fi Quality' : mobileSubPage === 'mobile_quality' ? 'Mobile Data Quality' : mobileSubPage === 'equalizer' ? 'Equalizer & DSP' : mobileSubPage === 'downloads' ? 'Downloads' : mobileSubPage === 'playback' ? 'Playback' : mobileSubPage === 'content' ? 'Region & Content' : mobileSubPage === 'appearance' ? 'Appearance' : mobileSubPage === 'performance' ? 'Performance' : mobileSubPage === 'local_music' ? 'Local Music' : mobileSubPage === 'storage' ? 'Storage' : mobileSubPage === 'backup' ? 'Your Data' : mobileSubPage === 'language' ? 'Language' : 'About'}
+              {mobileSubPage === 'sources' ? 'Sources' : mobileSubPage === 'wifi_quality' ? 'Wi-Fi Quality' : mobileSubPage === 'mobile_quality' ? 'Mobile Data Quality' : mobileSubPage === 'equalizer' ? 'Equalizer & DSP' : mobileSubPage === 'downloads' ? 'Downloads' : mobileSubPage === 'playback' ? 'Playback' : mobileSubPage === 'content' ? 'Region & Content' : mobileSubPage === 'appearance' ? 'Tampilan' : mobileSubPage === 'performance' ? 'Performance' : mobileSubPage === 'local_music' ? 'Local Music' : mobileSubPage === 'storage' ? 'Storage' : mobileSubPage === 'backup' ? 'Your Data' : mobileSubPage === 'language' ? 'Language' : 'About'}
             </h2>
           </div>
           <button
@@ -431,7 +438,7 @@
           { id: 'downloads', label: 'Downloads', icon: 'download' },
           { id: 'playback', label: 'Playback', icon: 'play' },
           { id: 'content', label: 'Region & Content', icon: 'globe' },
-          { id: 'appearance', label: 'Appearance', icon: 'palette' },
+          { id: 'appearance', label: 'Tampilan', icon: 'palette' },
           { id: 'performance', label: 'Performance', icon: 'clock' },
           { id: 'storage', label: 'Storage', icon: 'hard-drive' },
           { id: 'backup', label: 'Your Data', icon: 'archive' },
@@ -799,8 +806,8 @@
                     <Icon name="palette" size={18} />
                   </div>
                   <div class="min-w-0 flex-1">
-                    <h4 class="text-sm font-semibold text-white">Appearance</h4>
-                    <p class="text-xs text-muted-fg mt-0.5">OLED black theme, background glow, UI scale</p>
+                    <h4 class="text-sm font-semibold text-white">Tampilan</h4>
+                    <p class="text-xs text-muted-fg mt-0.5">Warna aksen, latar belakang, dan ukuran teks</p>
                   </div>
                 </div>
                 <Icon name="chevron-right" size={15} class="text-muted-fg/80 shrink-0 ml-2" />
@@ -1200,59 +1207,59 @@
               <div class="rounded-2xl bg-panel sm:bg-white/[0.045] divide-y divide-white/[0.06] overflow-hidden">
                 <div class="p-4 flex items-center justify-between gap-3">
                   <div>
-                    <h4 class="text-sm font-semibold text-white">Adaptive Artwork Tint</h4>
-                    <p class="text-xs text-muted-fg mt-0.5">Match player ambient glow to active track artwork</p>
+                    <h4 class="text-sm font-semibold text-white">Warna otomatis</h4>
+                    <p class="text-xs text-muted-fg mt-0.5">Ikuti warna sampul lagu yang sedang diputar.</p>
                   </div>
                   <input
                     type="checkbox"
-                    bind:checked={currentSettings.dynamic_theme}
-                    onchange={save}
+                    aria-label="Warna otomatis"
+                    checked={currentSettings.dynamic_theme}
+                    onchange={(event) => { currentSettings.dynamic_theme = event.currentTarget.checked; save(); }}
                     class="am-toggle shrink-0"
                   />
                 </div>
 
                 <div class="p-4 space-y-2.5">
-                  <h4 class="text-sm font-semibold text-white">Background Mode</h4>
+                  <h4 class="text-sm font-semibold text-white">Warna aksen</h4>
+                  <div class="flex justify-between gap-1">
+                    {#each Object.entries(accents) as [name, color]}
+                      {@const active = !currentSettings.dynamic_theme && resolveAccent(currentSettings.accent_preset) === color}
+                      <button type="button" title={name} aria-label={name} aria-pressed={active}
+                        class="grid place-items-center h-10 flex-1 rounded-full cursor-pointer focus-visible:outline-white"
+                        onclick={() => { currentSettings.accent_preset = name; currentSettings.dynamic_theme = false; save(); }}>
+                        <span class="w-6 h-6 rounded-full {active ? 'ring-2 ring-white ring-offset-2 ring-offset-panel' : ''}" style:background-color={color}></span>
+                      </button>
+                    {/each}
+                  </div>
+                </div>
+
+                <div class="p-4 space-y-2.5">
+                  <h4 class="text-sm font-semibold text-white">Latar belakang</h4>
                   <div class="grid grid-cols-3 gap-2">
-                    <button
-                      type="button"
-                      onclick={() => { currentSettings.ambient_mesh_mode = 'oled'; save(); }}
-                      class="p-2.5 rounded-xl text-xs text-center transition-[background-color,color,transform,opacity,width,height] cursor-pointer {currentSettings.ambient_mesh_mode === 'oled' ? 'bg-white/[0.12] ring-1 ring-inset ring-white/40 text-white font-semibold' : 'bg-white/[0.04] text-muted-fg hover:text-white'}"
-                    >
-                      OLED Black
-                    </button>
-                    <button
-                      type="button"
-                      onclick={() => { currentSettings.ambient_mesh_mode = 'fluid'; save(); }}
-                      class="p-2.5 rounded-xl text-xs text-center transition-[background-color,color,transform,opacity,width,height] cursor-pointer {currentSettings.ambient_mesh_mode === 'fluid' ? 'bg-white/[0.12] ring-1 ring-inset ring-white/40 text-white font-semibold' : 'bg-white/[0.04] text-muted-fg hover:text-white'}"
-                    >
-                      Fluid Mesh
-                    </button>
-                    <button
-                      type="button"
-                      onclick={() => { currentSettings.ambient_mesh_mode = 'vibrant'; save(); }}
-                      class="p-2.5 rounded-xl text-xs text-center transition-[background-color,color,transform,opacity,width,height] cursor-pointer {currentSettings.ambient_mesh_mode === 'vibrant' ? 'bg-white/[0.12] ring-1 ring-inset ring-white/40 text-white font-semibold' : 'bg-white/[0.04] text-muted-fg hover:text-white'}"
-                    >
-                      Vibrant Glow
-                    </button>
+                    {#each [['oled', 'OLED Black'], ['fluid', 'Fluid Mesh'], ['vibrant', 'Vibrant Glow']] as [mode, label]}
+                      {@const selected = currentSettings.ambient_mesh_mode === mode}
+                      <button type="button" aria-pressed={selected}
+                        onclick={() => { currentSettings.ambient_mesh_mode = mode; save(); }}
+                        class="px-1 py-2.5 min-h-11 rounded-xl text-xs text-center transition-colors cursor-pointer {selected ? 'bg-white/[0.12] ring-1 ring-inset ring-white/40 text-white font-semibold' : 'bg-white/[0.04] text-muted-fg hover:text-white'}">
+                        {label}
+                      </button>
+                    {/each}
                   </div>
                 </div>
 
                 <div class="p-4 space-y-2.5">
                   <div class="flex items-center justify-between">
-                    <h4 class="text-sm font-semibold text-white">Text UI Scale</h4>
+                    <h4 class="text-sm font-semibold text-white">Ukuran teks</h4>
                     <span class="text-xs font-mono tabular-nums text-muted-fg">{currentSettings.ui_scale || 100}%</span>
                   </div>
                   <input
                     type="range"
+                    aria-label="Ukuran teks"
                     min="80"
                     max="125"
                     step="5"
                     bind:value={currentSettings.ui_scale}
-                    onchange={() => {
-                      save();
-                      document.documentElement.style.fontSize = `${(currentSettings.ui_scale / 100) * 16}px`;
-                    }}
+                    onchange={save}
                     class="am-range w-full"
                   />
                 </div>

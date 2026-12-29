@@ -1,4 +1,6 @@
 <script lang="ts">
+  import PlayerCover from './PlayerCover.svelte';
+  import ReserveIcon from "./ReserveIcon.svelte";
   import type { TrackInfo, TrackLyrics, ResolvedStream } from '../types';
   import Icon from './Icon.svelte';
   import { getTrackAudioInfo, getHighResCoverUrl } from '../utils/audioInfo';
@@ -26,6 +28,7 @@
     currentStream?: ResolvedStream | null;
     isPlaying: boolean;
     isBuffering: boolean;
+    reservePercent?: number;
     positionSecs: number;
     lyricPos?: number;
     durationSecs: number;
@@ -72,6 +75,7 @@
     currentStream = null,
     isPlaying,
     isBuffering,
+    reservePercent = 0,
     positionSecs,
     lyricPos = positionSecs,
     durationSecs,
@@ -415,14 +419,14 @@
   let currentLyricTeaser = $derived.by(() => {
     if (lyrics?.lines && lyrics.lines.length > 0) {
       if (activeLyricIndex >= 0 && lyrics.lines[activeLyricIndex]) {
-        return lyrics.lines[activeLyricIndex].text;
+        return lyrics.lines[activeLyricIndex].text.trim() || 'Buka lirik';
       }
-      return lyrics.lines[0].text;
+      return lyrics.lines[0].text.trim() || 'Buka lirik';
     }
     if (lyrics?.plain_lyrics) {
-      return lyrics.plain_lyrics.split('\n')[0] || 'The hook is on the way';
+      return lyrics.plain_lyrics.trim().split('\n')[0] || 'Buka lirik';
     }
-    return 'The hook is on the way';
+    return 'Buka lirik';
   });
 </script>
 
@@ -430,25 +434,12 @@
 
 <!-- svelte-ignore a11y_no_static_element_interactions -->
 <div
-  class="fixed inset-0 z-50 flex flex-col bg-black text-white select-none overflow-hidden {isClosing ? 'opacity-0 pointer-events-none transition-[transform,opacity,border-radius] duration-[260ms] ease-[cubic-bezier(0.32,0.72,0,1)]' : isDraggingSheet ? '' : 'animate-sheet-expand transition-[transform,opacity,border-radius] duration-[260ms] ease-[cubic-bezier(0.32,0.72,0,1)]'}"
+  class="fixed inset-0 z-50 flex flex-col theme-surface text-white select-none overflow-hidden {isClosing ? 'opacity-0 pointer-events-none transition-[transform,opacity,border-radius] duration-[260ms] ease-[cubic-bezier(0.32,0.72,0,1)]' : isDraggingSheet ? '' : 'animate-sheet-expand transition-[transform,opacity,border-radius] duration-[260ms] ease-[cubic-bezier(0.32,0.72,0,1)]'}"
   style="transform-origin: 50% calc(100% - 92px); transform: {isClosing ? 'translateY(calc(100% - 148px)) scale(0.92)' : `translateY(${Math.max(0, currentTranslateY)}px) scale(${1 - Math.min(0.08, currentTranslateY / 1800)})`}; border-radius: {isClosing ? '20px' : `${currentTranslateY > 0 ? Math.min(28, currentTranslateY * 0.22) : 0}px`}; padding-top: {activeMode === 'artwork' ? '0px' : 'calc(var(--safe-top, 0px) + 0.5rem)'}; padding-bottom: calc(var(--safe-bottom, 0px) + 0.75rem);"
   ontouchmove={handleTouchMove}
   ontouchend={handleTouchEnd}
   ontouchcancel={handleTouchEnd}
 >
-  <!-- Full-Bleed Atmospheric Blurred Album Art Wash -->
-  {#if currentTrack?.thumbnail_url}
-    {#key currentTrack.id}
-      <img
-        src={getHighResCoverUrl(currentTrack.thumbnail_url, 'thumb')}
-        alt=""
-        class="absolute inset-0 w-full h-full object-cover bc-art-blur opacity-40 -z-20 pointer-events-none animate-backdrop-fade"
-        style="animation-duration: 450ms;"
-      />
-    {/key}
-  {/if}
-  <div class="absolute inset-0 bg-gradient-to-b from-black/55 via-black/72 to-black/94 -z-10 pointer-events-none"></div>
-
   {#if activeMode !== 'artwork'}
     <!-- TOP DRAG HANDLE BAR (Lyrics & Queue) -->
     <div
@@ -549,28 +540,12 @@
 
         <!-- Crisp Floating Album Sleeve -->
         <div
-          class="relative flex items-center justify-center w-full h-full px-7 pt-14 pb-4"
+          class="relative flex items-center justify-center w-full h-full px-7 pt-11 pb-4 [container-type:size]"
           style="transform: translateX({artDragX}px); transition: {artDragX !== 0 ? 'none' : 'transform 240ms cubic-bezier(0.22, 1, 0.36, 1)'};"
         >
-          {#if isPlaying}
-            <div
-              class="pointer-events-none absolute w-[290px] h-[290px] rounded-full opacity-75 animate-ambient-breathe -z-10"
-              style="background: radial-gradient(circle, var(--ambient-glow, rgba(45, 212, 191, 0.28)) 0%, transparent 70%);"
-            ></div>
-          {/if}
-          <div class="relative aspect-square w-full max-w-[330px] max-h-full rounded-2xl overflow-hidden bg-neutral-900 ring-1 ring-inset ring-white/[0.14] transition-[transform,opacity] duration-300 ease-[cubic-bezier(0.32,0.72,0,1)] {isPlaying ? 'scale-100' : 'scale-95 opacity-90'}">
+          <div class="relative aspect-square w-[min(100cqh,100%,330px)] rounded-2xl overflow-hidden bg-neutral-900 transition-[transform,opacity] duration-300 ease-[cubic-bezier(0.32,0.72,0,1)] {isPlaying ? 'scale-100' : 'scale-95 opacity-90'}">
             {#key currentTrack?.id}
-              {#if currentTrack?.thumbnail_url}
-                <img
-                  src={getHighResCoverUrl(currentTrack.thumbnail_url, 'full')}
-                  alt=""
-                  class="h-full w-full object-cover animate-cover-swap"
-                />
-              {:else}
-                <div class="h-full w-full bg-neutral-900 flex items-center justify-center animate-cover-swap">
-                  <Icon name="music" size={64} class="text-white/20" />
-                </div>
-              {/if}
+              <PlayerCover src={currentTrack?.thumbnail_url} />
             {/key}
           </div>
         </div>
@@ -784,21 +759,24 @@
   <!-- BOTTOM CONTROLS STAGE -->
   <div class="px-6 pt-1 pb-1 shrink-0 flex flex-col {activeMode === 'lyrics' ? 'gap-2' : 'gap-2.5'}">
     {#if activeMode === 'artwork'}
-      <!-- Spotify-style Inline Lyric Preview ABOVE Title & Artist -->
-      <button
-        type="button"
-        onclick={() => (activeMode = 'lyrics')}
-        class="w-full px-3 py-1.5 rounded-full bg-white/[0.08] border border-white/[0.06] flex items-center gap-2 text-left text-white/80 hover:text-white active:bg-white/[0.12] transition-colors select-none cursor-pointer"
-      >
-        <Icon name="music" size={12} class="text-white/60 shrink-0" />
-        <span class="text-xs font-medium truncate flex-1">{currentLyricTeaser}</span>
-        <Icon name="chevron-right" size={14} class="text-white/45 shrink-0" />
-      </button>
+      {#if isBuffering}
+        <div class="flex items-center justify-between text-xs font-medium tabular-nums h-10">
+          <span class="text-white/80">{reservePercent ? `Menyiapkan ${reservePercent}%` : 'Memuat audio…'}</span>
+          {#if reservePercent}
+            <button type="button" onclick={onTogglePlay} class="h-10 px-1 font-semibold text-white active:opacity-70">Putar sekarang</button>
+          {/if}
+        </div>
+      {:else if lyrics?.lines?.length || lyrics?.plain_lyrics}
+        <button type="button" onclick={() => (activeMode = 'lyrics')} class="flex items-center justify-center gap-2 h-10 text-xs text-white/65 active:text-white">
+          <Icon name="music" size={14} class="shrink-0" />
+          <span class="truncate">{currentLyricTeaser}</span>
+        </button>
+      {/if}
 
       <!-- Title & Artist + Signal Path + Heart & More -->
-      <div class="flex items-start justify-between gap-3 pt-0.5">
+      <div class="flex items-start justify-between gap-1 pt-0.5">
         <div class="min-w-0 flex-1">
-          <h2 class="text-[20px] font-bold text-white truncate tracking-tight leading-snug">
+          <h2 class="text-[21px] font-semibold text-white line-clamp-2 tracking-tight leading-tight [overflow-wrap:anywhere]">
             {currentTrack?.title || 'Not Playing'}
           </h2>
           <button
@@ -808,16 +786,18 @@
           >
             {currentTrack?.artist || 'Unknown Artist'}
           </button>
+          {#if currentStream && !isBuffering}
           <div
-            class="inline-flex items-center gap-1.5 text-[10.5px] font-mono text-white/55 mt-1 cursor-default"
+            class="inline-flex items-center gap-1.5 text-[11px] text-white/60 mt-1 cursor-default"
             title="Kualitas audio saat ini"
           >
             <span class="w-1.5 h-1.5 rounded-full {isDspActive ? 'bg-white' : 'bg-[#F5F5F7]/70'}"></span>
-            <span>{audioInfo.isFlac ? 'FLAC 24-bit' : audioInfo.pillSubtext} · {isDspActive ? 'DSP' : 'Direct'}</span>
+            <span>{audioInfo.isFlac ? 'FLAC 24-bit' : audioInfo.pillSubtext}<span class="max-[360px]:hidden"> · {isDspActive ? 'DSP' : 'Direct'}</span></span>
           </div>
+          {/if}
         </div>
 
-        <div class="flex items-center gap-2 shrink-0 pt-0.5">
+        <div class="flex items-center shrink-0 pt-0.5">
           <button
             type="button"
             onclick={onToggleLike}
@@ -831,7 +811,7 @@
           <button
             type="button"
             onclick={() => currentTrack && onOpenActions(currentTrack)}
-            class="rm-icon-btn h-10 w-10 rounded-full flex items-center justify-center"
+            class="h-10 w-10 rounded-full flex items-center justify-center text-white/70 active:bg-white/10"
             aria-label="Track Options"
             title="Track Options"
           >
@@ -910,7 +890,7 @@
           </div>
         </div>
       </div>
-      <div class="flex items-center justify-between text-[11px] text-white/60 font-mono tabular-nums font-medium">
+      <div class="flex items-center justify-between text-[11px] text-white/65 tabular-nums font-medium">
         <span>{formatTime(displayProgress)}</span>
         <span>{formatRemaining(displayProgress, durationSecs)}</span>
       </div>
@@ -931,11 +911,14 @@
       <button
         type="button"
         onclick={onTogglePlay}
-        class="rm-btn-accent h-14 w-14 rounded-full flex items-center justify-center cursor-pointer"
-        aria-label={isPlaying ? 'Pause' : 'Play'}
-        title={isPlaying ? 'Pause' : 'Play'}
+        disabled={isBuffering && !reservePercent}
+        class="rm-btn-play h-14 w-14 rounded-full flex items-center justify-center cursor-pointer"
+        aria-label={isBuffering ? (reservePercent ? 'Putar sekarang' : 'Memuat audio') : isPlaying ? 'Pause' : 'Play'}
+        title={isBuffering && reservePercent ? 'Menyiapkan audio ' + reservePercent + '% · Putar sekarang' : isPlaying ? 'Pause' : 'Play'}
       >
-        {#if isBuffering}
+        {#if isBuffering && reservePercent}
+          <ReserveIcon percent={reservePercent} size={22} />
+        {:else if isBuffering}
           <div class="h-5 w-5 animate-spin rounded-full border-2 border-current/25 border-t-current"></div>
         {:else if isPlaying}
           <Icon name="pause" size={24} class="text-current" />

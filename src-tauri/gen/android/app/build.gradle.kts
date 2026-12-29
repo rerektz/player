@@ -22,8 +22,8 @@ android {
         applicationId = "com.rmusic.stream"
         minSdk = 26
         targetSdk = 37
-        versionCode = 6040
-        versionName = "0.6.9"
+        versionCode = 6041
+        versionName = "0.6.10"
     }
 
     signingConfigs {

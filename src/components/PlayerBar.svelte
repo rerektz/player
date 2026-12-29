@@ -1,4 +1,6 @@
 <script lang="ts">
+  import PlayerCover from './PlayerCover.svelte';
+  import ReserveIcon from "./ReserveIcon.svelte";
   import Icon from './Icon.svelte';
   import type { TrackInfo, DownloadedTrackInfo } from '../types';
   import type { ConnectDevice, ConnectStatus } from '../lib/rmusicConnect';
@@ -14,6 +16,7 @@
     currentTrack: TrackInfo | null;
     isPlaying: boolean;
     isBuffering: boolean;
+    reservePercent?: number;
     positionSecs: number;
     isScrubbing?: boolean;
     durationSecs: number;
@@ -57,6 +60,7 @@
     currentTrack,
     isPlaying,
     isBuffering,
+    reservePercent = 0,
     positionSecs = $bindable(0),
     isScrubbing = $bindable(false),
     durationSecs,
@@ -125,7 +129,7 @@
 </script>
 
 <footer
-  class="hidden md:flex absolute bottom-3 left-1/2 -translate-x-1/2 w-[calc(100%-2.5rem)] max-w-[1000px] h-[66px] rounded-[18px] bc-glass-dock px-4 py-1.5 items-center justify-between gap-3.5 z-50 select-none"
+  class="hidden md:flex absolute bottom-3 left-1/2 -translate-x-1/2 w-[calc(100%-2.5rem)] max-w-[1000px] h-[72px] rounded-[18px] bc-glass-dock player-dock px-4 py-1.5 items-center justify-between gap-3.5 z-50 select-none"
   onwheel={(e) => {
     if ((e.target as HTMLElement).tagName !== 'INPUT') {
       e.preventDefault();
@@ -135,13 +139,6 @@
     }
   }}
 >
-  <!-- Ambient glow lives on its own layer so it never overrides .bc-glass-dock's dark base -->
-  <div
-    class="pointer-events-none absolute inset-0 rounded-[inherit] overflow-hidden -z-10"
-    style="background: radial-gradient(ellipse 42% 150% at 6% 50%, var(--ambient-glow, rgba(45, 212, 191, 0.16)) 0%, transparent 70%); opacity: 0.75;"
-    aria-hidden="true"
-  ></div>
-
   <!-- COLUMN 1: NOW PLAYING TRACK INFO -->
   <div class="w-[30%] min-w-[180px] max-w-[300px] flex items-center gap-3 shrink">
     {#if currentTrack}
@@ -154,18 +151,8 @@
         title="Open Full Screen (F)"
       >
         {#key currentTrack.id}
-          {#if currentTrack.thumbnail_url}
-            <img
-              src={currentTrack.thumbnail_url}
-              alt=""
-              onerror={(e) => { (e.currentTarget as HTMLElement).style.display = 'none'; }}
-              class="h-full w-full object-cover transition-transform animate-cover-swap"
-            />
-          {/if}
+          <PlayerCover src={currentTrack.thumbnail_url} small />
         {/key}
-        <div class="absolute inset-0 bg-neutral-900 flex items-center justify-center text-muted-fg/80 -z-10">
-          <Icon name="music" size={16} />
-        </div>
         <div class="absolute inset-0 bg-black/40 opacity-0 group-hover:opacity-100 flex items-center justify-center transition-opacity text-white">
           <Icon name="maximize-2" size={12} />
         </div>
@@ -179,6 +166,9 @@
         >
           {currentTrack.title}
         </button>
+        {#if isBuffering}
+          <div class="truncate text-xs text-white/80 tabular-nums mt-0.5">{reservePercent ? `Memuat ${reservePercent}%` : 'Memuat audio…'}</div>
+        {:else}
         <button
           type="button"
           onclick={() => onNavigateToArtist(currentTrack!.artist, currentTrack!.artist_id)}
@@ -187,6 +177,7 @@
         >
           {currentTrack.artist}
         </button>
+        {/if}
       </div>
       <button
         type="button"
@@ -211,7 +202,7 @@
   <!-- COLUMN 2: CENTER CONTROLS & TIMELINE SCRUBBER -->
   <div class="flex-1 max-w-[440px] flex flex-col items-center justify-center gap-1 min-w-0 px-2">
     <!-- Control Buttons Row -->
-    <div class="flex items-center gap-4">
+    <div class="flex items-center gap-2 min-[900px]:gap-4">
       <!-- Shuffle -->
       <button
         type="button"
@@ -244,11 +235,14 @@
       <button
         type="button"
         onclick={onTogglePlay}
+        disabled={isBuffering && !reservePercent}
         class="rm-btn-play w-9 h-9 rounded-full flex items-center justify-center shrink-0 cursor-pointer"
-        title={isPlaying ? 'Pause' : 'Play'}
-        aria-label={isPlaying ? 'Pause' : 'Play'}
+        title={isBuffering ? (reservePercent ? 'Putar sekarang' : 'Memuat audio') : isPlaying ? 'Pause' : 'Play'}
+        aria-label={isBuffering ? (reservePercent ? 'Putar sekarang' : 'Memuat audio') : isPlaying ? 'Pause' : 'Play'}
       >
-        {#if isBuffering}
+        {#if isBuffering && reservePercent}
+          <ReserveIcon percent={reservePercent} size={15} />
+        {:else if isBuffering}
           <div class="h-3.5 w-3.5 animate-spin rounded-full border-2 border-black/25 border-t-black"></div>
         {:else if isPlaying}
           <Icon name="pause" size={16} class="text-current" />
@@ -286,7 +280,7 @@
 
     <!-- RMusic Hairline Seekbar Row with Negative Remaining Time (-3:40) -->
     <div class="w-full flex items-center gap-2">
-      <span class="text-[10.5px] font-mono tabular-nums text-white/75 w-8 text-right shrink-0 select-none">{formatTime(isScrubbing ? scrubPos : positionSecs)}</span>
+      <span class="text-[11px] font-medium tabular-nums text-white/75 w-8 text-right shrink-0 select-none">{formatTime(isScrubbing ? scrubPos : positionSecs)}</span>
       <div
         class="relative flex-1 h-3 flex items-center group cursor-pointer"
         onmousemove={(e) => {
@@ -350,7 +344,7 @@
           class="absolute inset-0 w-full h-full opacity-0 cursor-pointer z-10"
         />
       </div>
-      <span class="text-[10.5px] font-mono tabular-nums text-white/75 w-8 text-left shrink-0 select-none">{formatTimeRemaining(isScrubbing ? scrubPos : positionSecs, durationSecs)}</span>
+      <span class="text-[11px] font-medium tabular-nums text-white/75 w-8 text-left shrink-0 select-none">{formatTimeRemaining(isScrubbing ? scrubPos : positionSecs, durationSecs)}</span>
     </div>
   </div>
 
@@ -585,7 +579,7 @@
           <Icon name="volume-2" size={15} />
         {/if}
       </button>
-      <div class="relative w-20 h-3 flex items-center group cursor-pointer">
+      <div class="relative w-12 min-[900px]:w-20 h-3 flex items-center group cursor-pointer">
         <div class="absolute inset-x-0 h-[3.5px] group-hover:h-1.5 rounded-full bg-white/25 transition-[height] duration-150 overflow-hidden pointer-events-none">
           <div
             class="h-full rounded-full relative"

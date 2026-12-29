@@ -31,6 +31,7 @@
   import ErrorBoundary from './components/ErrorBoundary.svelte';
   import { loadJSON, saveJSON, loadString, saveString, removeKey } from './lib/storage';
   import { openTrack, prefetchNextTrack, radioForTrack } from './lib/playback';
+  import { queueWindow, cloudWindow, restoreSelection, type QueueSnapshot } from './lib/queueCheckpoint';
   import { errorMessage, humanizeError } from './lib/errors';
   import { checkForUpdates, type UpdateInfo } from './lib/updater';
   import {
@@ -58,7 +59,6 @@
     type ConnectStatus,
     type RemotePlaybackState
   } from './lib/rmusicConnect';
-  import { extractColorsFromCover, setCustomAccent } from './colorExtractor';
   import { shuffleFisherYates } from './utils/shuffle';
   import { requestAndroidAudioPermission, openAndroidPermissionSettings, pickFolderUniversal } from './utils/audioInfo';
 
@@ -417,6 +417,7 @@
   let queueIndex = $state(-1);
   let isPlaying = $state(false);
   let isBuffering = $state(false);
+  let reservePercent = $state(0);
   // Honest phase/error surfaced to the UI. player_state comes from the core's
   // PlayerPhase; frontend stops guessing "ended" from a near-duration position.
   let playerPhase = $state<'idle' | 'resolving' | 'buffering' | 'playing' | 'paused' | 'seeking' | 'recovering' | 'ended' | 'error' | 'stopped'>('idle');
@@ -559,18 +560,24 @@
   // shortcut: sessions older than this are considered stale, not "recent", and are ignored on startup.
   const CHECKPOINT_TTL_MS = 4 * 60 * 60 * 1000;
 
+  let queueRevision: string | undefined;
   function saveQueue() {
-    saveJSON(accountKey(QUEUE_STORAGE_KEY), { tracks: tracks.slice(0, 100), queueIndex });
+    const key = accountKey(QUEUE_STORAGE_KEY);
+    const revision = globalThis.crypto?.randomUUID?.() ?? `${Date.now()}-${Math.random()}`;
+    const stored = saveJSON(key, { tracks, queueIndex, revision });
+    queueRevision = stored ? revision : undefined;
+    if (!stored) saveJSON(key, queueWindow(tracks, queueIndex));
   }
 
   function restoreQueue() {
-    const data = loadJSON<{ tracks?: TrackInfo[]; queueIndex?: number }>(accountKey(QUEUE_STORAGE_KEY));
+    const data = loadJSON<QueueSnapshot>(accountKey(QUEUE_STORAGE_KEY));
+    queueRevision = data?.revision;
     const cleanList = sanitizeTrackList(data?.tracks || []);
     if (cleanList.length) {
       tracks = cleanList;
       const savedIdx = data?.queueIndex;
       queueIndex = typeof savedIdx === 'number' ? Math.min(Math.max(savedIdx, 0), cleanList.length - 1) : 0;
-      syncRustQueue();
+      syncRustQueue(false);
     }
   }
 
@@ -581,8 +588,7 @@
     lastSessionSaveMs = now;
     const sessionPayload = {
       currentTrack,
-      tracks: tracks.slice(0, 100),
-      queueIndex: Math.min(Math.max(0, queueIndex), 99),
+      ...queueWindow(tracks, queueIndex),
       positionSecs: Math.floor(positionSecs || 0),
       durationSecs: Math.floor(durationSecs || currentTrack.duration_secs || 0),
       shuffleMode,
@@ -590,11 +596,14 @@
       volume,
       ts: now
     };
-    saveJSON(accountKey(SESSION_STORAGE_KEY), sessionPayload);
+    const local = { ...sessionPayload, revision: queueRevision, absoluteIndex: queueIndex };
+    if (!saveJSON(accountKey(SESSION_STORAGE_KEY), local)) {
+      saveJSON(accountKey(SESSION_STORAGE_KEY), { ...local, tracks: [currentTrack], queueIndex: 0 });
+    }
     if (isYtLoggedIn && !currentTrack.id.startsWith('local_') && (force || now - lastCloudSessionSyncMs >= 30_000)) {
       lastCloudSessionSyncMs = now;
       syncUserStateToCloud({ last_session: {
-        ...sessionPayload, tracks: sessionPayload.tracks.filter(t => !t.id.startsWith('local_'))
+        ...sessionPayload, ...cloudWindow(sessionPayload)
       } });
     }
   }
@@ -602,6 +611,8 @@
   function restorePlaybackSession() {
     const data = loadJSON<{
       currentTrack?: TrackInfo;
+      absoluteIndex?: number;
+      revision?: string;
       tracks?: TrackInfo[];
       queueIndex?: number;
       positionSecs?: number;
@@ -615,9 +626,11 @@
     if (!data?.currentTrack || !isPureMusicTrack(data.currentTrack)) return;
     if (data.ts && (Date.now() - data.ts) > CHECKPOINT_TTL_MS) return;
     currentTrack = data.currentTrack;
-    const cleanList = sanitizeTrackList(data.tracks || []);
-    tracks = cleanList.length > 0 ? cleanList : [data.currentTrack];
-    queueIndex = typeof data.queueIndex === 'number' ? Math.min(Math.max(data.queueIndex, 0), tracks.length - 1) : 0;
+    const saved = loadJSON<QueueSnapshot>(accountKey(QUEUE_STORAGE_KEY));
+    const restored = restoreSelection({ ...data, currentTrack: data.currentTrack }, saved, isPureMusicTrack);
+    queueRevision = restored.revision;
+    tracks = restored.tracks;
+    queueIndex = restored.queueIndex;
     positionSecs = Number(data.positionSecs) || 0;
     durationSecs = Number(data.durationSecs) || data.currentTrack.duration_secs || 0;
     if (data.shuffleMode) shuffleMode = data.shuffleMode;
@@ -626,18 +639,16 @@
       volume = data.volume;
     }
     isLiked = library.isLiked(data.currentTrack.id);
-    if (appSettings.dynamic_theme && data.currentTrack.thumbnail_url) {
-      extractColorsFromCover(data.currentTrack.thumbnail_url);
-    }
     loadLyrics(data.currentTrack);
-    syncRustQueue();
+    // Reopening twice without pressing Play must not invalidate the checkpoint.
+    syncRustQueue(false);
     // currentStream stays null → isPlaying stays false → no autoplay.
     // When user presses play, togglePlay()'s existing "!currentStream" block starts + seeks to positionSecs.
   }
 
   let queueUpdate = Promise.resolve();
-  function syncRustQueue() {
-    saveQueue();
+  function syncRustQueue(persist = true) {
+    if (persist) saveQueue();
     const videoIds = tracks.map(t => t.id);
     const currentIndex = queueIndex >= 0 && videoIds[queueIndex] === currentTrack?.id ? queueIndex : null;
     queueUpdate = queueUpdate.then(() => invoke<void>('set_queue', { videoIds, currentIndex }))
@@ -648,11 +659,6 @@
   let savedArtists = $state<ArtistInfo[]>([]);
   let isDetailView = $derived(!!viewingLocalPlaylist || activeNav === 'artist' || activeNav === 'collection');
 
-  function applyUiScale(scale: number) {
-    if (typeof document !== 'undefined') {
-      document.documentElement.style.fontSize = `${((scale || 100) / 100) * 16}px`;
-    }
-  }
 
   let userDisplayName = $state(
     (typeof localStorage !== 'undefined' && localStorage.getItem('rmusic_display_name')) || ''
@@ -1537,6 +1543,7 @@
 
   function handleUpdateSettings(newSt: AppSettings) {
     const regionChanged = (newSt.music_region || 'ID') !== (appSettings.music_region || 'ID');
+    const normalizationChanged = appSettings.audio_normalization !== newSt.audio_normalization;
     appSettings = newSt;
     if (isYtLoggedIn) syncUserStateToCloud({ settings: newSt });
     saveString('rmusic_saved_region', newSt.music_region || 'ID');
@@ -1547,23 +1554,7 @@
       personalizedShelves = [];
       selectHomeFilter(currentHomeFilter, true);
     }
-    if (newSt.ui_scale) {
-      applyUiScale(newSt.ui_scale);
-    }
-    invoke('set_volume', { volume: getNormalizedVolume(volume) }).catch(() => {});
-    if (newSt.dynamic_theme && currentTrack?.thumbnail_url) {
-      extractColorsFromCover(currentTrack.thumbnail_url);
-    } else if (newSt.accent_preset) {
-      const presets: Record<string, string> = {
-        crimson: '#fa233b',
-        violet: '#8B5CF6',
-        cyan: '#06B6D4',
-        amber: '#F59E0B',
-        emerald: '#10B981'
-      };
-      const hex = presets[newSt.accent_preset.toLowerCase()] || '#2dd4bf';
-      setCustomAccent(hex);
-    }
+    if (normalizationChanged) invoke('set_volume', { volume: getNormalizedVolume(volume) }).catch(() => {});
   }
 
   function handleCrossfadeChange(secs: number) {
@@ -1967,7 +1958,7 @@
     }
   }
 
-  async function selectTrack(index: number, trackList?: TrackInfo[], forceRestart = false) {
+  async function selectTrack(index: number, trackList?: TrackInfo[], forceRestart = false, startSecs = 0) {
     if (trackList) {
       tracks = trackList;
     }
@@ -2020,9 +2011,10 @@
     currentStream = null;
     lastEndedTrackId = null;
     prefetchedTrackId = null;
-    positionSecs = 0;
+    positionSecs = startSecs;
     durationSecs = selected.duration_secs || 0;
     errorMsg = null;
+    reservePercent = 0;
     isBuffering = true;
     isPlaying = true;
     isLiked = favoriteTracks.some(t => t.id === selected.id);
@@ -2035,7 +2027,7 @@
     // Start play_track directly without a competing duplicate pre_resolve_stream request.
     const streamPromise = openTrack(selected.id, controller.signal, () => {
       if (reqId === playRequestId) showToast('Mencoba memutar ulang...');
-    });
+    }, startSecs);
 
     // Sync full playlist order once (preserves repeat mode and keeps track positions intact).
     syncRustQueue();
@@ -2055,12 +2047,6 @@
     playsSinceHomeRefresh++;
     syncNativeMediaSession(selected, true, selected.duration_secs || 0, 0);
 
-    if (appSettings.dynamic_theme && selected.thumbnail_url) {
-      extractColorsFromCover(selected.thumbnail_url);
-    } else if (!appSettings.dynamic_theme && appSettings.accent_preset) {
-      setCustomAccent(appSettings.accent_preset);
-    }
-
     try {
       const stream = await streamPromise;
       if (reqId !== playRequestId) return;
@@ -2068,7 +2054,7 @@
       if (stream.duration_secs > 0) durationSecs = stream.duration_secs;
       isPlaying = true;
       applyFadeIn(volume, appSettings.crossfade_seconds);
-      syncNativeMediaSession(selected, true, durationSecs, 0);
+      syncNativeMediaSession(selected, true, durationSecs, startSecs);
       loadLyrics(selected);
       tasteProfile.recordPlayStart(selected);
       tasteVersion++;
@@ -2100,6 +2086,11 @@
       void sendConnectCommand({ type: 'toggle_play', targetDeviceId: remoteTargetDeviceId });
       return;
     }
+    if (isBuffering && reservePercent && currentStream) {
+      await invoke('play_now', { trackId: currentStream.video_id })
+        .catch(err => console.warn('Gagal memulai pemutaran', err));
+      return;
+    }
     if (isTogglingPlay || isBuffering) return;
     if (!currentTrack) {
       if (tracks.length > 0) {
@@ -2126,19 +2117,15 @@
         const reqId = ++playRequestId;
         playAbortController?.abort();
         playAbortController = null;
-        const resumePos = positionSecs;
+        const resumePos = positionSecs > 2 && positionSecs < (durationSecs || 99999) - 2 ? positionSecs : 0;
         isBuffering = true;
         try {
-          const stream = await invoke<ResolvedStream>('play_track', { videoId: currentTrack.id });
+          const stream = await invoke<ResolvedStream>('play_track', { videoId: currentTrack.id, startSecs: resumePos });
           if (reqId !== playRequestId) return;
           currentStream = stream;
           lastEndedTrackId = null;
           if (stream.duration_secs > 0) durationSecs = stream.duration_secs;
-          if (resumePos > 2 && resumePos < (durationSecs || 99999) - 2) {
-            await invoke('seek_to', { seconds: resumePos });
-            if (reqId !== playRequestId) return;
-            positionSecs = resumePos;
-          }
+          positionSecs = resumePos;
           isPlaying = true;
           applyFadeIn(volume, appSettings.crossfade_seconds);
           syncNativeMediaSession(currentTrack, true, durationSecs, positionSecs);
@@ -2758,7 +2745,6 @@
       } catch {}
     }
 
-    applyUiScale(settings.uiScale || 100);
     // Broken covers everywhere fall back to the gradient placeholder (app.css .img-fallback).
     const onImgError = (e: Event) => {
       const img = e.target as HTMLImageElement;
@@ -2978,9 +2964,7 @@
             if (st.track && st.track.id !== currentTrack?.id) {
               currentTrack = st.track;
               isLiked = favoriteTracks.some(f => f.id === st.track!.id);
-              if (appSettings.dynamic_theme && st.track.thumbnail_url) {
-                extractColorsFromCover(st.track.thumbnail_url);
-              }
+
             }
           },
           onCommand: (cmd) => {
@@ -3017,9 +3001,6 @@
         saveString('rmusic_saved_region', loadedReg);
         if (loadedReg !== prevReg) {
           selectHomeFilter('all', true);
-        }
-        if (st.accent_preset && !st.dynamic_theme) {
-          setCustomAccent(st.accent_preset);
         }
         const savedCrossfade = loadString('rmusic_crossfade');
         if (savedCrossfade !== null) {
@@ -3321,6 +3302,16 @@
       }
       isPlaying = u.is_playing;
       isBuffering = u.is_buffering;
+      if (isBuffering && u.reserve_percent && !reservePercent) {
+        showToast('Koneksi lambat. Tekan putar untuk mulai sekarang, atau tunggu agar lebih lancar.');
+      }
+      reservePercent = u.reserve_percent ?? 0;
+      if (currentStream?.video_id === u.track_id && u.stream_itag > 0 && u.stream_bitrate > 0 &&
+          (currentStream.itag !== u.stream_itag || currentStream.bitrate !== u.stream_bitrate ||
+           currentStream.mime_hint !== u.stream_mime_hint)) {
+        currentStream = { ...currentStream, itag: u.stream_itag, bitrate: u.stream_bitrate,
+          mime_hint: u.stream_mime_hint };
+      }
       if (u.player_state) playerPhase = u.player_state;
       if (u.is_playing && errorMsg === lastPlaybackError) errorMsg = null;
       lastPlaybackError = u.last_error ?? null;
@@ -3332,9 +3323,7 @@
         if (found) {
           currentTrack = found;
           refreshAfterPlay();
-          if (appSettings.dynamic_theme && found.thumbnail_url) {
-            extractColorsFromCover(found.thumbnail_url);
-          }
+
         }
       }
       // Feature 1: Automatic Next-Track Pre-caching (positionSecs >= 70% or remaining <= 35s)
@@ -3488,10 +3477,7 @@
 <svelte:body class:overflow-hidden={showMobileNowPlaying || !!mobileActionTrack || showStatsModal || showAudioFxModal || showConnectedDevicesModal || showSettingsModal || showCreatePlaylistModal || showImportYtModal || showYtAccountModal || showOnboarding} />
 
 <div class="relative flex h-[100dvh] w-screen overflow-hidden flex-col bg-abyss text-[#f5f5f5] font-sans antialiased select-none">
-  <!-- Dynamic Ambient Background Glow (Desktop only for 120fps Android WebView responsiveness) -->
-  {#if settings.ambientGlow && !isMobile && !isCompactViewport}
-    <AmbientBackground coverUrl={currentTrack?.thumbnail_url} mode={appSettings.ambient_mesh_mode} />
-  {/if}
+  <AmbientBackground settings={appSettings} coverUrl={currentTrack?.thumbnail_url} />
 
   <!-- MAIN APP CONTAINER -->
   <div class="relative z-10 flex h-full w-full flex-row text-base bg-transparent">
@@ -3541,7 +3527,7 @@
     {/if}
 
     <!-- RIGHT WORKSPACE COLUMN: Header + Main Scroll Viewport + Right Drawer -->
-    <div class="relative flex flex-1 flex-col min-w-0 h-full overflow-hidden {appSettings.ambient_mesh_mode === 'oled' ? 'bg-black' : 'bg-black md:bg-black/15'}">
+    <div class="relative flex flex-1 flex-col min-w-0 h-full overflow-hidden bg-transparent">
       <!-- TOP HEADER -->
       <AppHeader
         {isDetailView}
@@ -3991,6 +3977,7 @@
         {durationSecs}
         {isPlaying}
         {isBuffering}
+        {reservePercent}
         isLiked={currentTrack ? favoriteTracks.some(f => f.id === currentTrack!.id) : false}
         isDownloaded={currentTrack ? downloadedTracks.some(d => d.video_id === currentTrack!.id) : false}
         {isKeyboardOpen}
@@ -4042,6 +4029,7 @@
         {currentTrack}
         {isPlaying}
         {isBuffering}
+        {reservePercent}
         bind:positionSecs
         bind:isScrubbing
         {durationSecs}
@@ -4106,10 +4094,7 @@
             if (resumeTrack) {
               const idx = tracks.findIndex(t => t.id === resumeTrack.id);
               const nextList = idx >= 0 ? tracks : [resumeTrack, ...tracks];
-              await selectTrack(idx >= 0 ? idx : 0, nextList, true);
-              if (resumePos > 2) {
-                setTimeout(() => { void seek(resumePos); }, 500);
-              }
+              await selectTrack(idx >= 0 ? idx : 0, nextList, true, resumePos > 2 ? resumePos : 0);
             }
           }
         }}
@@ -4128,6 +4113,7 @@
         {currentStream}
         {isPlaying}
         {isBuffering}
+        {reservePercent}
         {positionSecs}
         {durationSecs}
         isLiked={favoriteTracks.some(f => f.id === currentTrack!.id)}
@@ -4246,6 +4232,7 @@
       {currentStream}
       {isPlaying}
       {isBuffering}
+      {reservePercent}
       {positionSecs}
       {lyricPos}
       {durationSecs}
@@ -4567,10 +4554,7 @@
             if (resumeTrack) {
               const idx = tracks.findIndex(t => t.id === resumeTrack.id);
               const nextList = idx >= 0 ? tracks : [resumeTrack, ...tracks];
-              await selectTrack(idx >= 0 ? idx : 0, nextList, true);
-              if (resumePos > 2) {
-                setTimeout(() => { void seek(resumePos); }, 500);
-              }
+              await selectTrack(idx >= 0 ? idx : 0, nextList, true, resumePos > 2 ? resumePos : 0);
             }
           }
         }}

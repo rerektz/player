@@ -77,7 +77,7 @@
   );
 </script>
 
-<header data-tauri-drag-region class="flex min-h-12 md:h-12 shrink-0 items-center justify-between px-4 md:px-5 border-b transition-colors duration-200 {isScrolled ? 'bc-glass md:bg-abyss/70 md:backdrop-blur-2xl border-white/[0.06]' : 'bg-abyss border-transparent md:bg-transparent md:backdrop-blur-none'} relative z-50 gap-3 select-none pt-[calc(var(--safe-top,0px)+0.5rem)] pb-2 md:pt-0 md:pb-0" aria-label="App header">
+<header data-tauri-drag-region class="flex min-h-12 md:h-12 shrink-0 items-center justify-between px-4 md:px-5 border-b transition-colors duration-200 {isScrolled ? 'bc-glass md:bg-abyss/70 md:backdrop-blur-2xl border-white/[0.06]' : 'bg-transparent border-transparent md:backdrop-blur-none'} relative z-50 gap-3 select-none pt-[calc(var(--safe-top,0px)+0.5rem)] pb-2 md:pt-0 md:pb-0" aria-label="App header">
   {#snippet avatarContent(iconSize: number)}
     {#if isYtLoggedIn && ytAccountInfo?.avatar}
       <img src={ytAccountInfo.avatar} alt="" class="w-full h-full object-cover" />

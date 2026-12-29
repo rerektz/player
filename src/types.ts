@@ -142,7 +142,10 @@ export interface PlayerStateUpdate {
   duration_secs: number;
   is_playing: boolean;
   is_buffering: boolean;
+  reserve_percent?: number;
   stream_itag: number;
+  stream_bitrate: number;
+  stream_mime_hint: string;
   prefetched_next_id: string | null;
   is_ended?: boolean;
   /** Honest playback phase from the audio thread; UI should render from this. */

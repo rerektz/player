@@ -24,14 +24,16 @@ export function loadJSON<T>(key: string): T | null {
   }
 }
 
-export function saveJSON(key: string, value: unknown): void {
+export function saveJSON(key: string, value: unknown): boolean {
   const store = safeStorage();
-  if (!store) return;
+  if (!store) return false;
   try {
     store.setItem(key, JSON.stringify(value));
+    return true;
   } catch (e) {
     // Quota exceeded or serialization failed: keep running, but leave a trace.
     console.warn('storage write failed', key, e);
+    return false;
   }
 }
 

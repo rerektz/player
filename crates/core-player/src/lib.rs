@@ -239,7 +239,11 @@ pub struct PlayerStateUpdate {
     pub duration_secs: f32,
     pub is_playing: bool,
     pub is_buffering: bool,
+    #[serde(default)]
+    pub reserve_percent: u8,
     pub stream_itag: u32,
+    pub stream_bitrate: u32,
+    pub stream_mime_hint: String,
     pub prefetched_next_id: Option<String>,
     pub is_ended: bool,
     /// Machine-readable playback state so the UI stops guessing from booleans.

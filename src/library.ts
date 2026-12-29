@@ -249,8 +249,12 @@ export const library = {
       data.playlists = [];
     }
     const cleanName = name.trim() || `Playlist #${data.playlists.length + 1}`;
+    const base = 'pl_' + (globalThis.crypto?.randomUUID?.() ?? Date.now().toString(36) + Math.random().toString(36).slice(2));
+    let id = base;
+    let suffix = 0;
+    while (data.playlists.some(p => p.id === id)) id = base + '_' + ++suffix;
     const newPl: LocalPlaylist = {
-      id: 'pl_' + Date.now().toString(36) + Math.random().toString(36).slice(2, 5),
+      id,
       name: cleanName,
       created_at: Date.now(),
       tracks: [],

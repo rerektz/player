@@ -1,8 +1,9 @@
 <script lang="ts">
+  import PlayerCover from './PlayerCover.svelte';
+  import ReserveIcon from "./ReserveIcon.svelte";
   import { onMount, onDestroy } from 'svelte';
   import type { TrackInfo, TrackLyrics, ResolvedStream } from '../types';
   import Icon from './Icon.svelte';
-  import CoverArt from './CoverArt.svelte';
   import { getTrackAudioInfo } from '../utils/audioInfo';
   import {
     isTranslationEnabled,
@@ -29,6 +30,7 @@
     currentStream?: ResolvedStream | null;
     isPlaying: boolean;
     isBuffering: boolean;
+    reservePercent?: number;
     positionSecs: number;
     lyricPos?: number;
     durationSecs: number;
@@ -55,6 +57,7 @@
     currentStream = null,
     isPlaying,
     isBuffering,
+    reservePercent = 0,
     positionSecs,
     lyricPos = positionSecs,
     durationSecs,
@@ -331,27 +334,13 @@
 <!-- RMUSIC FULLSCREEN IMMERSION CONTAINER -->
 <!-- svelte-ignore a11y_no_static_element_interactions -->
 <div
-  class="fixed inset-0 z-[55] flex flex-col bg-[#09090d] text-white select-none overflow-hidden transition-[transform,opacity,border-radius] duration-[240ms] ease-[cubic-bezier(0.32,0.72,0,1)] {isClosing ? 'opacity-0 translate-y-[36vh] scale-[0.86] rounded-[24px] pointer-events-none' : 'animate-zen-open'}"
+  class="fixed inset-0 z-[55] flex flex-col theme-surface text-white select-none overflow-hidden transition-[transform,opacity,border-radius] duration-[240ms] ease-[cubic-bezier(0.32,0.72,0,1)] {isClosing ? 'opacity-0 translate-y-[36vh] scale-[0.86] rounded-[24px] pointer-events-none' : 'animate-zen-open'}"
   style="transform-origin: 50% calc(100% - 46px);"
   onmousemove={handleMouseMove}
 >
-  <!-- FULL-BLEED BLURRED ARTWORK ATMOSPHERE (Clipped wrapper; no opacity-override keyframes) -->
-  <div class="absolute inset-0 overflow-hidden pointer-events-none bg-[#09090d]" aria-hidden="true">
-    {#if currentTrack?.thumbnail_url}
-      {#key currentTrack.id}
-        <div
-          class="absolute -inset-12 bg-cover bg-center filter blur-[52px] opacity-[0.26] saturate-125 transition-opacity duration-500"
-          style="background-image: url('{currentTrack.thumbnail_url}');"
-        ></div>
-      {/key}
-    {/if}
-    <div class="absolute inset-0 bg-black/52"></div>
-    <div class="absolute inset-0 bg-gradient-to-t from-[#09090d] via-black/40 to-[#09090d]/78"></div>
-  </div>
-
   <!-- TOP BAR: MINIMAL GLASS CONTROLS (Auto-hides on idle) -->
   <div class="relative z-30 flex items-center justify-between px-6 lg:px-12 pt-6 transition-opacity duration-300 {showControls || showZenMenu ? 'opacity-100' : 'opacity-0 pointer-events-none'}">
-    <span class="inst-label select-none">Now Playing</span>
+    <span class="text-xs font-medium text-white/65 select-none">Sedang diputar</span>
 
     <div class="flex items-center gap-2 relative">
       {#if hasLyricsContent}
@@ -502,17 +491,17 @@
         aria-label="Exit Full Screen"
       >
         <Icon name="minimize-2" size={14} />
-        <span class="hidden sm:inline">Exit</span>
+        <span class="hidden sm:inline">Keluar</span>
       </button>
     </div>
   </div>
 
   <!-- 2-COLUMN WIDESCREEN CINEMA BODY (Aeri-inspired calm editorial split) -->
-  <div class="relative z-10 flex-1 grid grid-cols-1 lg:grid-cols-12 gap-8 lg:gap-16 px-8 lg:px-16 xl:px-24 py-4 min-h-0 items-center">
+  <div class:solo={!hasLyricsContent} class="relative z-10 flex-1 grid grid-cols-1 md:grid-cols-12 grid-rows-[minmax(0,1fr)] max-md:grid-rows-[minmax(0,2fr)_minmax(0,1fr)] gap-8 lg:gap-16 px-8 lg:px-16 xl:px-24 py-4 min-h-0 items-center">
     <!-- LEFT COLUMN: COMMANDING ARTWORK & CLEAN METADATA (5 cols) -->
-    <div class="lg:col-span-5 flex flex-col items-center lg:items-start justify-center space-y-4 max-w-[440px] mx-auto lg:mx-0 w-full">
+    <div class="album-column md:col-span-5 flex flex-col items-center lg:items-start justify-center space-y-4 max-w-[440px] mx-auto lg:mx-0 w-full h-full min-h-0 [container-type:size]">
       <!-- Sculpted Square Album Sleeve -->
-      <div class="relative group w-full flex justify-center lg:justify-start">
+      <div class="album-art relative group w-full flex justify-center lg:justify-start [&>div]:max-w-[min(100%,max(0px,100cqh-140px))]">
         <div class="relative aspect-square rounded-2xl overflow-hidden shadow-[0_28px_70px_rgba(0,0,0,0.62)] transition-[transform,opacity] duration-700 ease-out shrink-0 {
           isPlaying
             ? 'scale-100 ring-1 ring-white/[0.14]'
@@ -526,15 +515,15 @@
         }">
           {#key currentTrack.id}
             <div class="w-full h-full animate-cover-swap">
-              <CoverArt src={currentTrack.thumbnail_url} alt={currentTrack.title} className="w-full h-full object-cover" />
+              <PlayerCover src={currentTrack.thumbnail_url} />
             </div>
           {/key}
         </div>
       </div>
 
       <!-- Quiet Editorial Metadata (No Cluttered Badge Soup) -->
-      <div class="w-full text-center lg:text-left space-y-1 min-w-0 pt-1">
-        <h1 class="font-bold text-white tracking-tight leading-tight line-clamp-2 {
+      <div class="album-meta w-full text-center lg:text-left space-y-1 min-w-0 pt-1">
+        <h1 class="font-semibold text-white tracking-tight leading-tight line-clamp-2 {
           zenScale === 'compact'
             ? 'text-lg sm:text-xl'
             : zenScale === 'normal'
@@ -546,17 +535,21 @@
         <p class="text-white/70 truncate font-medium {zenScale === 'compact' ? 'text-sm' : 'text-[15px]'}">
           {currentTrack.artist}{currentTrack.album ? ` • ${currentTrack.album}` : ''}
         </p>
-        <div class="pt-1 flex items-center justify-center lg:justify-start gap-2 text-[10.5px] font-mono text-white/45">
+        {#if isBuffering}
+          <p class="pt-1 text-xs text-white/80 tabular-nums">{reservePercent ? `Menyiapkan audio ${reservePercent}%` : 'Memuat audio…'}</p>
+        {:else}
+        <div class="signal pt-1 flex items-center justify-center lg:justify-start gap-2 text-[11px] text-white/60">
           <span class="w-1.5 h-1.5 rounded-full {audioInfo.dotColorClass}"></span>
           <span class="uppercase tracking-wider">{audioInfo.badgeLabel}</span>
           <span>·</span>
           <span>{audioInfo.pillSubtext}</span>
         </div>
+        {/if}
       </div>
     </div>
 
     <!-- RIGHT COLUMN: BREATHABLE SYNCED LYRICS (7 cols) -->
-    <div class="lg:col-span-7 flex flex-col h-full justify-center min-h-0 relative">
+    <div class="lyric-column md:col-span-7 flex flex-col h-full justify-center min-h-0 relative">
       {#if lyrics && lyrics.lines && lyrics.lines.length > 0}
         <div
           bind:this={lyricsContainerEl}
@@ -618,7 +611,7 @@
         <div
           class="flex-1 overflow-y-auto no-scrollbar py-20 px-6 text-center lg:text-left mask-fade space-y-3"
         >
-          <p class="inst-label mb-2">Lyrics</p>
+          <p class="text-sm font-medium text-white/60 mb-2">Lirik</p>
           {#each lyrics.plain_lyrics.split('\n') as pLine, idx}
             {#if pLine.trim()}
               <div>
@@ -642,9 +635,9 @@
           {/each}
         </div>
       {:else}
-        <div class="flex-1 flex flex-col items-center justify-center text-white/30 space-y-3 pb-20">
+        <div class="flex-1 flex flex-col items-center justify-center text-white/60 space-y-3 pb-20">
           <Icon name="music" size={40} />
-          <p class="text-sm font-semibold tracking-wide">Lyrics Not Available for This Track</p>
+          <p class="text-sm font-semibold tracking-wide">Lirik belum tersedia</p>
         </div>
       {/if}
 
@@ -666,8 +659,8 @@
   </div>
 
   <!-- BOTTOM FLOATING GLASS CONTROLS (AUTO-HIDES ON IDLE) -->
-  <div class="relative z-10 px-8 pb-8 transition-opacity duration-300 {showControls ? 'opacity-100' : 'opacity-0 pointer-events-none'}">
-    <div class="max-w-2xl mx-auto rounded-3xl bg-black/60 backdrop-blur-2xl border border-white/10 p-4 shadow-2xl space-y-3">
+  <div class="relative z-10 px-8 pb-8 transition-opacity duration-300 {showControls || isBuffering ? 'opacity-100' : 'opacity-0 pointer-events-none'}">
+    <div class="max-w-2xl mx-auto px-4 py-3 space-y-4">
       <!-- Scrubbing Bar -->
       <div class="flex items-center gap-3">
         <span class="text-xs font-mono text-white/60 w-10 text-right">{formatTime(displayProgress)}</span>
@@ -695,7 +688,7 @@
       </div>
 
       <!-- Hero Transport Controls Row -->
-      <div class="flex items-center justify-between px-4">
+      <div class="flex items-center justify-between px-4 sm:grid sm:grid-cols-[1fr_auto_1fr]">
         <!-- Shuffle -->
         <button
           type="button"
@@ -724,11 +717,14 @@
           <button
             type="button"
             onclick={onTogglePlay}
+            disabled={isBuffering && !reservePercent}
             class="rm-btn-play h-13 w-13 rounded-full flex items-center justify-center cursor-pointer"
-            title="Play / Pause (Space)"
-            aria-label={isPlaying ? 'Pause' : 'Play'}
+            title={isBuffering ? (reservePercent ? 'Putar sekarang' : 'Memuat audio') : 'Play / Pause (Space)'}
+            aria-label={isBuffering ? (reservePercent ? 'Putar sekarang' : 'Memuat audio') : isPlaying ? 'Pause' : 'Play'}
           >
-            {#if isBuffering}
+            {#if isBuffering && reservePercent}
+              <ReserveIcon percent={reservePercent} size={21} />
+            {:else if isBuffering}
               <div class="h-5 w-5 rounded-full border-2 border-black/25 border-t-black animate-spin"></div>
             {:else if isPlaying}
               <Icon name="pause" size={22} class="text-current" />
@@ -749,7 +745,7 @@
           </button>
         </div>
 
-        <div class="flex items-center gap-2">
+        <div class="flex items-center gap-2 justify-self-end">
           {#if onOpenAudioFx}
             <button
               type="button"
@@ -831,6 +827,18 @@
 </div>
 
 <style>
+  .solo {
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: minmax(0, 1fr);
+  }
+  .solo .album-column {
+    grid-column: 1;
+    margin-inline: auto;
+  }
+  .solo .album-art, .solo .signal { justify-content: center; }
+  .solo .album-meta { text-align: center; }
+  .solo .lyric-column { display: none; }
+
   .mask-fade {
     mask-image: linear-gradient(to bottom, transparent 0%, black 15%, black 85%, transparent 100%);
     -webkit-mask-image: linear-gradient(to bottom, transparent 0%, black 15%, black 85%, transparent 100%);

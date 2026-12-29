@@ -1,5 +1,6 @@
 <script lang="ts">
-  import { getHighResCoverUrl } from '../utils/audioInfo';
+  import PlayerCover from './PlayerCover.svelte';
+  import ReserveIcon from "./ReserveIcon.svelte";
   import Icon from './Icon.svelte';
   import type { TrackInfo } from '../types';
 
@@ -9,6 +10,7 @@
     durationSecs: number;
     isPlaying: boolean;
     isBuffering: boolean;
+    reservePercent?: number;
     isLiked: boolean;
     isDownloaded: boolean;
     isKeyboardOpen: boolean;
@@ -25,6 +27,7 @@
     durationSecs,
     isPlaying,
     isBuffering,
+    reservePercent = 0,
     isLiked,
     isDownloaded,
     isKeyboardOpen,
@@ -101,15 +104,10 @@
     ontouchmove={handleTouchMove}
     ontouchend={handleTouchEnd}
     ontouchcancel={handleTouchEnd}
-    class="fixed left-3 right-3 z-30 h-[56px] rounded-2xl bc-glass-dock ring-1 ring-white/[0.12] px-2.5 pr-3 flex items-center justify-between gap-2.5 select-none overflow-hidden md:hidden cursor-pointer active:scale-[0.99] transition-[transform,opacity] duration-200 ease-[cubic-bezier(0.32,0.72,0,1)] {isKeyboardOpen ? 'translate-y-36 opacity-0 pointer-events-none' : 'translate-y-0 opacity-100'}"
+    class="fixed left-3 right-3 z-30 h-[60px] rounded-2xl bc-glass-dock player-dock px-2.5 pr-3 flex items-center justify-between gap-2.5 select-none overflow-hidden md:hidden cursor-pointer active:scale-[0.99] transition-[transform,opacity] duration-200 ease-[cubic-bezier(0.32,0.72,0,1)] {isKeyboardOpen ? 'translate-y-36 opacity-0 pointer-events-none' : 'translate-y-0 opacity-100'}"
     style="bottom: calc(64px + max(8px, var(--safe-bottom, env(safe-area-inset-bottom, 0px))));"
   >
-    <!-- Ambient glow on its own layer so it never overrides .bc-glass-dock's dark base -->
-    <div
-      class="pointer-events-none absolute inset-0 rounded-[inherit] -z-10"
-      style="background: radial-gradient(circle at 12% 50%, var(--ambient-glow, rgba(45, 212, 191, 0.22)) 0%, transparent 62%); opacity: 0.78;"
-      aria-hidden="true"
-    ></div>
+
     <!-- Subtle Bottom Progress Track -->
     {#if durationSecs > 0}
       <div class="pointer-events-none absolute inset-x-2.5 bottom-0 h-[2px] bg-white/[0.08] overflow-hidden rounded-full">
@@ -136,28 +134,24 @@
       class="flex items-center gap-2.5 min-w-0 flex-1"
       style="transform: translateX({swipeOffsetX}px); transition: {swipeAxis === 'x' ? 'none' : 'transform 220ms cubic-bezier(0.22, 1, 0.36, 1)'};"
     >
-      <div class="relative h-[42px] w-[42px] rounded-lg overflow-hidden bg-neutral-900 shrink-0 ring-1 ring-inset ring-white/[0.1] shadow-sm">
+      <div class="relative h-11 w-11 rounded-lg overflow-hidden bg-neutral-900 shrink-0 ring-1 ring-inset ring-white/[0.1] shadow-sm">
         {#key currentTrack.id}
-          {#if currentTrack.thumbnail_url}
-            <img src={getHighResCoverUrl(currentTrack.thumbnail_url, 'thumb')} alt="" loading="lazy" decoding="async" class="h-full w-full object-cover animate-cover-swap" />
-          {:else}
-            <div class="h-full w-full flex items-center justify-center text-white/30 animate-cover-swap">
-              <Icon name="music" size={18} />
-            </div>
-          {/if}
+          <PlayerCover src={currentTrack.thumbnail_url} small />
         {/key}
       </div>
       <div class="min-w-0 flex-1">
         <div class="truncate text-sm font-semibold text-white tracking-tight">
           {currentTrack.title}
         </div>
-        <div class="truncate text-xs text-muted-fg mt-0.5 font-medium">{currentTrack.artist}</div>
+        <div class="truncate text-xs text-white/75 mt-0.5 font-medium tabular-nums">
+          {isBuffering ? (reservePercent ? `Memuat ${reservePercent}%` : 'Memuat audio…') : currentTrack.artist}
+        </div>
       </div>
     </div>
 
     <!-- Controls: Bare crisp white Play/Pause + Next (Swipe card left/right for Prev/Next, tap for Now Playing) -->
     <div
-      class="flex items-center gap-1.5 shrink-0"
+      class="flex items-center gap-0.5 shrink-0"
       onclick={(e) => e.stopPropagation()}
       ontouchstart={(e) => e.stopPropagation()}
       ontouchend={(e) => e.stopPropagation()}
@@ -165,11 +159,14 @@
       <button
         type="button"
         onclick={(e) => { e.stopPropagation(); onTogglePlay(); }}
-        class="h-10 w-10 rounded-full text-white hover:bg-white/[0.08] active:bg-white/[0.14] flex items-center justify-center active:scale-90 transition-[background-color,transform]"
-        aria-label={isPlaying ? 'Pause' : 'Play'}
-        title={isPlaying ? 'Pause' : 'Play'}
+        disabled={isBuffering && !reservePercent}
+        class="h-11 w-11 rounded-full text-white hover:bg-white/[0.08] active:bg-white/[0.14] flex items-center justify-center active:scale-90 transition-[background-color,transform]"
+        aria-label={isBuffering ? (reservePercent ? 'Putar sekarang' : 'Memuat audio') : isPlaying ? 'Pause' : 'Play'}
+        title={isBuffering && reservePercent ? 'Menyiapkan audio ' + reservePercent + '% · Putar sekarang' : isPlaying ? 'Pause' : 'Play'}
       >
-        {#if isBuffering}
+        {#if isBuffering && reservePercent}
+          <ReserveIcon percent={reservePercent} size={18} />
+        {:else if isBuffering}
           <div class="h-4 w-4 animate-spin rounded-full border-2 border-white/30 border-t-white"></div>
         {:else if isPlaying}
           <Icon name="pause" size={20} class="text-white" />
@@ -180,7 +177,7 @@
       <button
         type="button"
         onclick={(e) => { e.stopPropagation(); onNext(); }}
-        class="h-10 w-10 rounded-full text-white/90 hover:bg-white/[0.08] active:bg-white/[0.14] flex items-center justify-center active:scale-90 transition-[background-color,transform]"
+        class="h-11 w-11 rounded-full text-white/90 hover:bg-white/[0.08] active:bg-white/[0.14] flex items-center justify-center active:scale-90 transition-[background-color,transform]"
         aria-label="Next"
         title="Next"
       >

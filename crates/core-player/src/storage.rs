@@ -131,12 +131,34 @@ pub struct StorageManager {
     worker_started: Arc<std::sync::atomic::AtomicBool>,
 }
 
+// Old versions assigned the same ID to every playlist created in one second.
+// Keep the first occurrence and reserve all original IDs before allocating suffixes.
+fn repair_playlist_ids(db: &mut LibraryDatabase) {
+    use std::collections::{HashMap, HashSet};
+    let mut reserved: HashSet<_> = db.playlists.iter().map(|p| p.id.clone()).collect();
+    let mut counts = HashMap::new();
+    for list in &mut db.playlists {
+        let index = counts.entry(list.id.clone()).or_insert(0usize);
+        *index += 1;
+        if *index == 1 && !list.id.is_empty() { continue; }
+        loop {
+            let id = format!("{}_{}", list.id, index);
+            if reserved.insert(id.clone()) {
+                list.id = id;
+                break;
+            }
+            *index += 1;
+        }
+    }
+}
+
 impl StorageManager {
     pub fn new(base_dir: PathBuf) -> Self {
         let _ = std::fs::create_dir_all(&base_dir);
         let db_path = base_dir.join("library.json");
         let initial_db = Self::read_from_disk(&db_path)
-            .or_else(|_| Self::read_from_disk(&base_dir.join("library.json.bak")))            .unwrap_or_default();
+            .or_else(|_| Self::read_from_disk(&base_dir.join("library.json.bak")))
+            .unwrap_or_default();
 
         Self {
             base_dir,
@@ -151,12 +173,12 @@ impl StorageManager {
 
     fn read_from_disk(path: &Path) -> Result<LibraryDatabase> {
         let data = std::fs::read_to_string(path)?;
-        let parsed = serde_json::from_str(&data)?;
+        let mut parsed = serde_json::from_str(&data)?;
+        repair_playlist_ids(&mut parsed);
         Ok(parsed)
     }
 
-    /// Write-once worker: while callers keep marking dirty, coalesce into one write,
-    /// then stop. Guarantees the last mutation is flushed within ~2s of the burst.
+    /// Coalesce mutations and retry failed saves on the next tick.
     async fn save_worker(
         db: Arc<RwLock<LibraryDatabase>>,
         db_path: PathBuf,
@@ -166,15 +188,15 @@ impl StorageManager {
     ) {
         loop {
             tokio::time::sleep(Duration::from_millis(2000)).await;
+            if !dirty.load(std::sync::atomic::Ordering::SeqCst) {
+                continue;
+            }
+            let guard = save_lock.clone().lock_owned().await;
             if !dirty.swap(false, std::sync::atomic::Ordering::SeqCst) {
                 continue;
             }
-            let _guard = save_lock.lock().await;
-            // Dirty was consumed above; a concurrent flush() may have written under
-            // this lock already — the snapshot below still captures the latest state,
-            // so writing unconditionally is safe (worst case: one redundant write).
             let snapshot = db.read().await.clone();
-            match Self::write_snapshot_blocking(&db_path, snapshot) {
+            match Self::write_snapshot(db_path.clone(), snapshot, guard).await {
                 Ok(()) => save_failed.store(false, std::sync::atomic::Ordering::SeqCst),
                 Err(e) => {
                     eprintln!("[storage] Library save FAILED: {e:#}");
@@ -190,39 +212,34 @@ impl StorageManager {
     fn write_snapshot_blocking(db_path: &Path, snapshot: LibraryDatabase) -> Result<()> {
         let json = serde_json::to_string_pretty(&snapshot)?;
         let tmp_path = db_path.with_extension("tmp");
-        std::fs::write(&tmp_path, json).context("Failed to write temporary library file")?;
-        // Keep the last known-good copy: if this rename leaves a corrupt main file,
-        // startup can recover from library.json.bak.
-        let _ = std::fs::rename(db_path, db_path.with_extension("json.bak"));
+        {
+            use std::io::Write;
+            let mut file = std::fs::File::create(&tmp_path)?;
+            file.write_all(json.as_bytes())?;
+            file.sync_all()?;
+        }
+        // Never rotate a corrupt primary over the backup we just recovered from.
+        if Self::read_from_disk(db_path).is_ok() {
+            std::fs::rename(db_path, db_path.with_extension("json.bak"))
+                .context("Failed to rotate library backup")?;
+        }
         std::fs::rename(&tmp_path, db_path).context("Failed to rename temporary library file")?;
         Ok(())
     }
 
-    async fn write_snapshot(&self) -> Result<()> {
-        let snapshot = {
-            let guard = self.db.read().await;
-            guard.clone()
-        };
-
-        let db_path = self.db_path.clone();
-        if let Ok(handle) = tokio::runtime::Handle::try_current() {
-            handle
-                .spawn_blocking(move || Self::write_snapshot_blocking(&db_path, snapshot))
-                .await
-                .map_err(|e| anyhow::anyhow!("save_to_disk failed: {e}"))?
-        } else {
-            Self::write_snapshot_blocking(&self.db_path, snapshot)
-        }
+    async fn write_snapshot(
+        db_path: PathBuf, snapshot: LibraryDatabase, guard: tokio::sync::OwnedMutexGuard<()>,
+    ) -> Result<()> {
+        // Even if the caller is cancelled, keep exclusive access until rename completes.
+        tokio::task::spawn_blocking(move || {
+            let _guard = guard;
+            Self::write_snapshot_blocking(&db_path, snapshot)
+        }).await.context("Library save task failed")?
     }
 
     /// Force an immediate flush (backup export, shutdown path).
     pub async fn save_to_disk(&self) -> Result<()> {
-        self.dirty.store(false, std::sync::atomic::Ordering::SeqCst);
-        let result = self.write_snapshot().await;
-        if let Err(e) = &result {
-            eprintln!("[storage] Library save FAILED: {e:#}");
-        }
-        result
+        self.flush().await
     }
 
     /// Mark the in-memory DB dirty; the save worker coalesces and flushes within ~2s.
@@ -242,9 +259,25 @@ impl StorageManager {
 
     /// Block until all pending mutations are on disk (call before app exit).
     pub async fn flush(&self) -> Result<()> {
-        let _guard = self.save_lock.lock().await;
-        self.dirty.store(false, std::sync::atomic::Ordering::SeqCst);
-        self.write_snapshot().await
+        self.flush_inner(false).await
+    }
+
+    pub async fn flush_pending(&self) -> Result<()> {
+        self.flush_inner(true).await
+    }
+
+    async fn flush_inner(&self, pending_only: bool) -> Result<()> {
+        let guard = self.save_lock.clone().lock_owned().await;
+        if !self.dirty.swap(false, std::sync::atomic::Ordering::SeqCst) && pending_only {
+            return Ok(());
+        }
+        let snapshot = self.db.read().await.clone();
+        let result = Self::write_snapshot(self.db_path.clone(), snapshot, guard).await;
+        self.save_failed.store(result.is_err(), std::sync::atomic::Ordering::SeqCst);
+        if result.is_err() {
+            self.schedule_save();
+        }
+        result
     }
 
     pub fn base_dir(&self) -> &Path {
@@ -283,8 +316,16 @@ impl StorageManager {
 
     pub async fn create_playlist(&self, name: String, description: String, cover_url: Option<String>) -> CustomPlaylist {
         let now = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+        let mut guard = self.db.write().await;
+        let stamp = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos();
+        let mut id = format!("pl_{stamp}");
+        let mut suffix = 0usize;
+        while guard.playlists.iter().any(|p| p.id == id) {
+            suffix += 1;
+            id = format!("pl_{stamp}_{suffix}");
+        }
         let playlist = CustomPlaylist {
-            id: format!("pl_{}", now),
+            id,
             name,
             description,
             cover_url,
@@ -292,10 +333,8 @@ impl StorageManager {
             tracks: Vec::new(),
         };
 
-        {
-            let mut guard = self.db.write().await;
-            guard.playlists.insert(0, playlist.clone());
-        }
+        guard.playlists.insert(0, playlist.clone());
+        drop(guard);
         self.schedule_save();
         playlist
     }
@@ -316,14 +355,13 @@ impl StorageManager {
 
     pub async fn delete_playlist(&self, id: &str) -> bool {
         let mut guard = self.db.write().await;
-        let prev_len = guard.playlists.len();
-        guard.playlists.retain(|p| p.id != id);
-        let deleted = guard.playlists.len() < prev_len;
+        let Some(index) = guard.playlists.iter().position(|p| p.id == id) else {
+            return false;
+        };
+        guard.playlists.remove(index);
         drop(guard);
-        if deleted {
-            self.schedule_save();
-        }
-        deleted
+        self.schedule_save();
+        true
     }
 
     pub async fn add_track_to_playlist(&self, playlist_id: &str, track: TrackInfo) -> bool {
@@ -448,8 +486,9 @@ impl StorageManager {
         if json_str.len() > 25_000_000 {
             return Err(anyhow!("Backup terlalu besar: maksimal 25 MB."));
         }
-        let imported: LibraryDatabase = serde_json::from_str(json_str).context("Invalid JSON backup format")?;
+        let mut imported: LibraryDatabase = serde_json::from_str(json_str).context("Invalid JSON backup format")?;
         let mut guard = self.db.write().await;
+        repair_playlist_ids(&mut imported);
         *guard = imported;
         drop(guard);
         // Import harus langsung tahan di disk — debounce bisa hilang saat crash sebelum flush.
@@ -460,6 +499,85 @@ impl StorageManager {
 #[cfg(test)]
 mod tests {
     use super::StorageManager;
+
+    #[tokio::test]
+    async fn appearance_survives_reopening_library() {
+        let dir = std::env::temp_dir().join(format!("rmusic-theme-{}", std::process::id()));
+        let storage = StorageManager::new(dir.clone());
+        let mut settings = storage.get_settings().await;
+        settings.ambient_mesh_mode = "vibrant".into();
+        settings.dynamic_theme = false;
+        settings.accent_preset = "violet".into();
+        settings.ui_scale = 115;
+        storage.update_settings(settings).await;
+        storage.flush_pending().await.unwrap();
+        let saved = StorageManager::new(dir.clone()).get_settings().await;
+        assert_eq!(saved.ambient_mesh_mode, "vibrant");
+        assert!(!saved.dynamic_theme);
+        assert_eq!(saved.accent_preset, "violet");
+        assert_eq!(saved.ui_scale, 115);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn shutdown_before_debounce_and_interrupted_rotation() {
+        let dir = std::env::temp_dir().join(format!("rmusic-exit-{}", std::process::id()));
+        let storage = StorageManager::new(dir.clone());
+        storage.flush_pending().await.unwrap();
+        assert!(!dir.join("library.json").exists());
+        storage.create_playlist("Exit".into(), String::new(), None).await;
+        storage.flush_pending().await.unwrap();
+        std::fs::rename(dir.join("library.json"), dir.join("library.json.bak")).unwrap();
+        std::fs::write(dir.join("library.tmp"), "{").unwrap();
+        assert_eq!(StorageManager::new(dir.clone()).get_playlists().await[0].name, "Exit");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn extreme_failed_flush_retries_after_write_access_returns() {
+        let dir = std::env::temp_dir().join(format!("rmusic-retry-{}", std::process::id()));
+        let storage = StorageManager::new(dir.clone());
+        storage.create_playlist("Retry".into(), String::new(), None).await;
+        std::fs::create_dir(dir.join("library.tmp")).unwrap();
+        assert!(storage.flush().await.is_err());
+        std::fs::remove_dir(dir.join("library.tmp")).unwrap();
+        tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+        let saved = StorageManager::new(dir.clone()).get_playlists().await;
+        let _ = std::fs::remove_dir_all(dir);
+        assert_eq!(saved.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn rapid_creation_and_legacy_duplicates_remain_independent() {
+        let dir = std::env::temp_dir().join(format!("rmusic-id-{}-{}", std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        let db = StorageManager::new(dir.clone());
+        for i in 0..1000 {
+            db.create_playlist(i.to_string(), String::new(), None).await;
+        }
+        db.flush().await.unwrap();
+        let mut data = StorageManager::new(dir.clone()).get_db().await;
+        let unique: std::collections::HashSet<_> = data.playlists.iter().map(|p| p.id.clone()).collect();
+        assert_eq!(unique.len(), 1000);
+        data.playlists.truncate(3);
+        for (pl, id) in data.playlists.iter_mut().zip(["pl_1", "pl_1", "pl_1_2"]) {
+            pl.id = id.to_string();
+        }
+        let old = serde_json::to_string(&data).unwrap();
+        db.import_backup_json(&old).await.unwrap();
+        let fixed = db.get_playlists().await;
+        assert_eq!(fixed[0].id, "pl_1");
+        assert_eq!(fixed[1].id, "pl_1_3");
+        assert_eq!(fixed[2].id, "pl_1_2");
+        assert!(db.rename_playlist(&fixed[1].id, "edited".into(), None).await);
+        assert!(db.delete_playlist(&fixed[0].id).await);
+        db.flush().await.unwrap();
+        let remaining = StorageManager::new(dir.clone()).get_playlists().await;
+        assert_eq!(remaining.len(), 2);
+        assert_eq!(remaining[0].name, "edited");
+        assert_eq!(remaining[1].id, "pl_1_2");
+        let _ = std::fs::remove_dir_all(dir);
+    }
 
     #[tokio::test]
     async fn debounced_save_flushes_within_window() {
@@ -483,7 +601,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn startup_recovers_from_bak_when_main_file_corrupt() {
+    async fn extreme_startup_recovers_from_bak_when_main_file_corrupt() {
         let dir = std::env::temp_dir().join(format!("rmusic_bak_test_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
 
@@ -500,6 +618,10 @@ mod tests {
         let recovered = StorageManager::new(dir.clone());
         let db = recovered.db.read().await;
         assert!(db.playlists.len() >= 1);
+        drop(db);
+        recovered.flush().await.unwrap();
+        std::fs::write(dir.join("library.json"), "{").unwrap();
+        assert_eq!(StorageManager::new(dir.clone()).get_playlists().await.len(), 1);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

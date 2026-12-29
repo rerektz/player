@@ -17,10 +17,24 @@ export function getAmbientGlow(): string {
   return currentGlow;
 }
 
-export function setCustomAccent(hex: string) {
-  currentAccent = hex;
-  currentGlow = `${hex}66`;
-  applyThemeColors(currentAccent, currentGlow);
+
+export const accents = {
+  jade: '#2dd4bf', crimson: '#fa233b', violet: '#8b5cf6',
+  cyan: '#06b6d4', amber: '#f59e0b', emerald: '#10b981'
+};
+
+export function resolveAccent(value?: string): string {
+  const key = value?.trim().toLowerCase() ?? '';
+  if (/^#[a-f0-9]{6}$/.test(key)) return key;
+  return Object.hasOwn(accents, key) ? accents[key as keyof typeof accents] : DEFAULT_ACCENT;
+}
+
+let cancelPending: (() => void) | undefined;
+
+export function setCustomAccent(value?: string) {
+  cancelPending?.();
+  const hex = resolveAccent(value);
+  applyThemeColors(hex, hex + '66');
 }
 
 function rgbToHex(r: number, g: number, b: number): string {
@@ -55,6 +69,8 @@ function accentTextOn(hex: string): string {
 }
 
 function applyThemeColors(accent: string, glow: string) {
+  currentAccent = accent;
+  currentGlow = glow;
   if (typeof document === 'undefined') return;
   const root = document.documentElement;
   root.style.setProperty('--accent-primary', accent);
@@ -62,127 +78,62 @@ function applyThemeColors(accent: string, glow: string) {
   root.style.setProperty('--ambient-glow', glow);
 }
 
-function hashStringToColor(str: string): { accent: string; glow: string } {
-  let hash = 0;
-  for (let i = 0; i < str.length; i++) {
-    hash = str.charCodeAt(i) + ((hash << 5) - hash);
-  }
-  const palettes = ['#2dd4bf', '#38bdf8', '#a78bfa', '#f472b6', '#fbbf24', '#34d399', '#f97316'];
-  const hex = palettes[Math.abs(hash) % palettes.length];
-  return { accent: hex, glow: `${hex}66` };
-}
-
-export async function extractColorsFromCover(imageUrl?: string | null): Promise<{ accent: string; glow: string }> {
-  if (!imageUrl || typeof window === 'undefined') {
-    applyThemeColors(DEFAULT_ACCENT, DEFAULT_GLOW);
-    return { accent: DEFAULT_ACCENT, glow: DEFAULT_GLOW };
-  }
-
+// Reuse a small cover instead of downloading a full image and a second blob.
+export function extractColorsFromCover(imageUrl: string) {
+  cancelPending?.();
   const cached = colorCache.get(imageUrl);
   if (cached) {
     applyThemeColors(cached.accent, cached.glow);
-    return cached;
+    return;
   }
 
-  // On Android / mobile WebView, skip offscreen <canvas> + fetch(blob) to eliminate GC & main-thread lag
-  if (window.AndroidMediaBridge || window.innerWidth < 768) {
-    const fast = hashStringToColor(imageUrl);
-    colorCache.set(imageUrl, fast);
-    applyThemeColors(fast.accent, fast.glow);
-    return fast;
-  }
-
-  try {
-    let src = imageUrl;
-    let blobUrl: string | null = null;
-
-    // In modern WebViews, fetching as a blob prevents canvas CORS taint SecurityError
+  const img = new Image();
+  const cancel = () => {
+    if (cancelPending !== cancel) return;
+    cancelPending = undefined;
+    clearTimeout(timer);
+    img.onload = img.onerror = null;
+    img.removeAttribute('src');
+  };
+  const timer = setTimeout(cancel, 3500);
+  cancelPending = cancel;
+  img.crossOrigin = 'anonymous';
+  img.decoding = 'async';
+  img.fetchPriority = 'low';
+  img.onerror = cancel;
+  img.onload = () => {
+    if (cancelPending !== cancel) return;
     try {
-      const resp = await fetch(imageUrl);
-      if (resp.ok) {
-        const blob = await resp.blob();
-        blobUrl = URL.createObjectURL(blob);
-        src = blobUrl;
+      const canvas = document.createElement('canvas');
+      canvas.width = canvas.height = 24;
+      const ctx = canvas.getContext('2d', { willReadFrequently: true });
+      if (!ctx) return;
+      ctx.drawImage(img, 0, 0, 24, 24);
+      const pixels = ctx.getImageData(0, 0, 24, 24).data;
+      let best = 0;
+      let accent = DEFAULT_ACCENT;
+      for (let i = 0; i < pixels.length; i += 4) {
+        if (pixels[i + 3] < 128) continue;
+        const r = pixels[i], g = pixels[i + 1], b = pixels[i + 2];
+        const score = getVibrancyScore(r, g, b);
+        if (score > best) {
+          best = score;
+          accent = rgbToHex(r, g, b);
+        }
       }
+      const glow = accent + '66';
+      if (colorCache.size >= 100) {
+        const oldest = colorCache.keys().next().value;
+        if (oldest !== undefined) colorCache.delete(oldest);
+      }
+      colorCache.set(imageUrl, { accent, glow });
+      applyThemeColors(accent, glow);
     } catch {
-      // Direct src fallback if network fetch is blocked
+      // A restricted canvas keeps the fallback already applied by the caller.
+    } finally {
+      cancel();
     }
-
-    return await new Promise<{ accent: string; glow: string }>((resolve) => {
-      let isSettled = false;
-      const finish = (res: { accent: string; glow: string }) => {
-        if (isSettled) return;
-        isSettled = true;
-        clearTimeout(timer);
-        if (blobUrl) URL.revokeObjectURL(blobUrl);
-        if (colorCache.size > 150) {
-          const firstKey = colorCache.keys().next().value;
-          if (firstKey) colorCache.delete(firstKey);
-        }
-        colorCache.set(imageUrl, res);
-        applyThemeColors(res.accent, res.glow);
-        resolve(res);
-      };
-
-      const timer = setTimeout(() => {
-        finish(hashStringToColor(imageUrl));
-      }, 2500);
-
-      const img = new Image();
-      if (!blobUrl) {
-        img.crossOrigin = 'anonymous';
-      }
-
-      img.onload = () => {
-        try {
-          const canvas = document.createElement('canvas');
-          canvas.width = 32;
-          canvas.height = 32;
-          const ctx = canvas.getContext('2d', { willReadFrequently: true });
-          if (!ctx) {
-            return finish(hashStringToColor(imageUrl));
-          }
-
-          ctx.drawImage(img, 0, 0, 32, 32);
-          const data = ctx.getImageData(0, 0, 32, 32).data;
-
-          let bestR = 45, bestG = 212, bestB = 191;
-          let maxScore = -1;
-
-          for (let i = 0; i < data.length; i += 16) {
-            const r = data[i];
-            const g = data[i + 1];
-            const b = data[i + 2];
-            const score = getVibrancyScore(r, g, b);
-
-            if (score > maxScore) {
-              maxScore = score;
-              bestR = r;
-              bestG = g;
-              bestB = b;
-            }
-          }
-
-          const accent = rgbToHex(bestR, bestG, bestB);
-          const glow = `rgba(${bestR}, ${bestG}, ${bestB}, 0.45)`;
-
-          currentAccent = accent;
-          currentGlow = glow;
-          finish({ accent, glow });
-        } catch {
-          finish(hashStringToColor(imageUrl));
-        }
-      };
-
-      img.onerror = () => {
-        finish(hashStringToColor(imageUrl));
-      };
-
-      img.src = src;
-    });
-  } catch {
-    const fallback = hashStringToColor(imageUrl);
-    applyThemeColors(fallback.accent, fallback.glow);
-    return fallback;
-  }
+  };
+  img.src = imageUrl;
+  return cancel;
 }

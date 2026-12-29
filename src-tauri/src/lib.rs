@@ -1061,10 +1061,11 @@ async fn fade_out_and_pause(duration_secs: f32, state: State<'_, AppState>) -> R
 #[tauri::command]
 async fn play_track(
     video_id: String,
+    start_secs: Option<f32>,
     state: State<'_, AppState>,
 ) -> Result<ResolvedStream, String> {
     // The player owns the deadline so it can cancel only the timed-out request.
-    state.player.play_track(&video_id).await.map_err(|e| e.to_string())
+    state.player.play_from(&video_id, start_secs.unwrap_or_default()).await.map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -1152,6 +1153,12 @@ async fn check_system_health(state: State<'_, AppState>) -> Result<SystemHealthI
         downloads_size_mb,
         botguard_ok,
     })
+}
+
+#[tauri::command]
+async fn play_now(state: State<'_, AppState>, track_id: String) -> Result<(), String> {
+    state.player.play_now(&track_id).await;
+    Ok(())
 }
 
 #[tauri::command]
@@ -1684,6 +1691,9 @@ pub fn run() {
             tauri::async_runtime::spawn(async move {
                 let mut last_pos: f32 = -1.0;
                 let mut last_playing: bool = false;
+                let mut last_phase = PlayerPhase::Idle;
+                let mut last_buffering = false;
+                let mut last_reserve = 0;
                 let mut recovery_triggered_at: Option<std::time::Instant> = None;
                 loop {
                     // Sleep adaptively: snappy 100ms ticker when playing, 250ms when paused/buffering
@@ -1699,7 +1709,12 @@ pub fn run() {
                         // Auto-recover a failed/stalled stream on the SAME track: reopen and
                         // resume from last good position. Coalesced (once per ~2s) so the
                         // 100ms ticker can't spawn a storm; recover_current is single-flight inside.
-                        if state_update.player_state == PlayerPhase::Error && !state_update.is_buffering {
+                        let upgrading = state_update.player_state == PlayerPhase::Playing
+                            && state_update.duration_secs - state_update.position_secs > 30.0
+                            && player_for_ticker.quality_ready(true);
+                        let switching = upgrading || (state_update.player_state == PlayerPhase::Buffering
+                            && player_for_ticker.quality_ready(false));
+                        if switching || (state_update.player_state == PlayerPhase::Error && !state_update.is_buffering) {
                             let too_soon = recovery_triggered_at
                                 .map(|t| t.elapsed() < Duration::from_secs(2))
                                 .unwrap_or(false);
@@ -1710,6 +1725,7 @@ pub fn run() {
                                 let rec_pos = state_update.position_secs;
                                 let rec_handle = handle.clone();
                                 tauri::async_runtime::spawn(async move {
+                                    if switching && !player_rec.quality_ready(upgrading) { return; }
                                     if let Err(e) = player_rec.recover_current(&rec_track, rec_pos).await {
                                         if e.to_string() == "Recovery disabled" { return; }
                                         eprintln!("recover_current failed for {rec_track}: {e}");
@@ -1722,12 +1738,16 @@ pub fn run() {
                         }
                         let state_changed = state_update.is_playing != last_playing
                             || state_update.is_ended
-                            || state_update.is_buffering;
+                            || state_update.player_state != last_phase
+                            || state_update.is_buffering != last_buffering;
                         let min_delta = 0.08;
                         let pos_changed = (state_update.position_secs - last_pos).abs() >= min_delta;
-                        if state_update.is_playing || state_changed || pos_changed {
+                        if state_update.is_playing || state_changed || pos_changed || state_update.reserve_percent != last_reserve {
+                            last_reserve = state_update.reserve_percent;
                             last_pos = state_update.position_secs;
                             last_playing = state_update.is_playing;
+                            last_phase = state_update.player_state;
+                            last_buffering = state_update.is_buffering;
                             if state_changed {
                                 media_for_ticker.set_playback(state_update.is_playing, state_update.position_secs);
                             }
@@ -1852,6 +1872,7 @@ pub fn run() {
             get_canvas_url,
             replay_current_track,
             toggle_play_pause,
+            play_now,
             stop,
             seek_to,
             set_queue,
@@ -1904,6 +1925,16 @@ pub fn run() {
             romanize_lyrics,
             bootstrap_app
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running RMusic tauri application");
+        .build(tauri::generate_context!())
+        .expect("error while building RMusic tauri application")
+        .run(|app, event| {
+            use tauri::Manager;
+            if matches!(event, tauri::RunEvent::Exit) {
+                if let Some(state) = app.try_state::<AppState>() {
+                    if let Err(err) = tauri::async_runtime::block_on(state.player.storage().flush_pending()) {
+                        eprintln!("[storage] Failed to save on exit: {err:#}");
+                    }
+                }
+            }
+        });
 }
