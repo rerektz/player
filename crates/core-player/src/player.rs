@@ -32,13 +32,51 @@ fn latency_log(video_id: &str, phase: &str, started: std::time::Instant) {
     }
 }
 
+#[cfg(windows)]
+fn available_space(dir: &std::path::Path) -> Option<u64> {
+    use std::os::windows::ffi::OsStrExt;
+    let path: Vec<u16> = dir.as_os_str().encode_wide().chain([0]).collect();
+    let mut free = 0u64;
+    // SAFETY: the UTF-16 path is terminated and free stays writable throughout the call.
+    let ok = unsafe {
+        windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW(
+            path.as_ptr(), &mut free, std::ptr::null_mut(), std::ptr::null_mut(),
+        )
+    };
+    (ok != 0).then_some(free)
+}
+
+#[cfg(unix)]
+fn available_space(dir: &std::path::Path) -> Option<u64> {
+    use std::os::unix::ffi::OsStrExt;
+    let path = std::ffi::CString::new(dir.as_os_str().as_bytes()).ok()?;
+    let mut stats = std::mem::MaybeUninit::<libc::statvfs>::uninit();
+    // SAFETY: statvfs initializes the output on success only.
+    let v = unsafe {
+        if libc::statvfs(path.as_ptr(), stats.as_mut_ptr()) != 0 { return None; }
+        stats.assume_init()
+    };
+    Some((v.f_bavail as u64).saturating_mul(v.f_frsize as u64))
+}
+
+fn stream_budget(max_mb: u64, available: Option<u64>) -> u64 {
+    let limit = max_mb.max(50).saturating_mul(1024 * 1024);
+    available.map_or(limit, |free| limit.min(free.saturating_sub(256 * 1024 * 1024) / 4))
+}
+
 /// Writes stream cache to disk and prunes oldest files if total exceeds `max_cache_mb`.
 fn write_and_enforce_stream_cache(
     cache_dir: &std::path::Path,
     cache_file: &std::path::Path,
     bytes: &[u8],
+    max_mb: u64,
 ) {
     let _ = std::fs::create_dir_all(cache_dir);
+    let budget = stream_budget(max_mb, available_space(cache_dir));
+    if bytes.len() as u64 > budget {
+        prune_dir_lru(cache_dir, budget.max(1));
+        return;
+    }
     // Two plays of the same ID must never share a writable temporary file.
     static CACHE_WRITE_ID: AtomicU64 = AtomicU64::new(0);
     let temp_file = cache_file.with_extension(format!("{}.{}.part",
@@ -50,11 +88,7 @@ fn write_and_enforce_stream_cache(
     } else {
         let _ = std::fs::remove_file(&temp_file);
     }
-    let max_mb = StorageManager::new(resolve_app_data_dir())
-        .get_settings_sync()
-        .map(|s| s.max_cache_mb.max(50))
-        .unwrap_or(250);
-    prune_dir_lru(cache_dir, max_mb * 1024 * 1024);
+    prune_dir_lru(cache_dir, budget);
 }
 
 pub fn prune_dir_lru(dir: &std::path::Path, max_bytes: u64) {
@@ -68,7 +102,7 @@ pub fn prune_dir_lru(dir: &std::path::Path, max_bytes: u64) {
     let mut total: u64 = 0;
     for entry in entries.flatten() {
         let path = entry.path();
-        if path.is_file() {
+        if path.extension().is_some_and(|ext| ext == "bin") && path.is_file() {
             if let Ok(m) = path.metadata() {
                 let sz = m.len();
                 total += sz;
@@ -523,22 +557,24 @@ fn push_prefetched_progressive(
 
 #[derive(Clone)]
 pub struct Preloader {
+    cache_settings: Option<StorageManager>,
     extractor: YtMusicExtractor,
     prefetched_progressive: Arc<Mutex<std::collections::VecDeque<(String, ProgressiveStreamBuffer, ResolvedStream)>>>,
-    queue: Arc<RwLock<Vec<String>>>,
+    queue: Arc<RwLock<crate::queue::PlayQueue>>,
 }
 
 impl Preloader {
     pub fn new(extractor: YtMusicExtractor) -> Self {
         Self {
             extractor,
+            cache_settings: None,
             prefetched_progressive: Arc::new(Mutex::new(std::collections::VecDeque::new())),
-            queue: Arc::new(RwLock::new(Vec::new())),
+            queue: Arc::new(RwLock::new(crate::queue::PlayQueue::from_ids(Vec::new()))),
         }
     }
 
     pub async fn set_queue(&self, video_ids: Vec<String>) {
-        *self.queue.write().await = video_ids;
+        *self.queue.write().await = crate::queue::PlayQueue::from_ids(video_ids);
     }
 
     pub async fn next_after(&self, current_video_id: &str) -> Option<String> {
@@ -548,10 +584,17 @@ impl Preloader {
     /// Up to `n` upcoming track ids after `current_video_id` (in queue order).
     pub async fn next_n_after(&self, current_video_id: &str, n: usize) -> Vec<String> {
         let q = self.queue.read().await;
-        match q.iter().position(|id| id == current_video_id) {
-            Some(pos) => q[pos + 1..(pos + 1 + n).min(q.len())].to_vec(),
-            None => Vec::new(),
+        let Some(mut entry) = q.current().filter(|&e| q.video_id(e) == Some(current_video_id))
+            .or_else(|| q.entry_for_video(current_video_id)) else { return Vec::new() };
+        let mut upcoming = Vec::new();
+        for _ in 0..n.min(q.len().saturating_sub(1)) {
+            let Some(next) = q.peek_next(entry) else { break };
+            if next == entry { break; }
+            let Some(video) = q.video_id(next) else { break };
+            upcoming.push(video.to_owned());
+            entry = next;
         }
+        upcoming
     }
 
     /// Pre-resolve URL immediately when queue updates or track starts so URL lookup is 0ms.
@@ -683,6 +726,7 @@ impl Preloader {
         if !prefetch {
             buf.activate.notify_one();
         }
+        let cache_settings = self.cache_settings.clone();
         let bg = buf.clone();
         let extractor = self.extractor.clone();
         let mut stream = meta.clone();
@@ -795,7 +839,11 @@ impl Preloader {
             if let Some(bytes) = bg.assemble_if_complete().filter(|b| b.len() as u64 == total) {
                 let dir = resolve_app_data_dir().join("stream_cache");
                 let path = dir.join(format!("{}.bin", crate::downloader::sanitize_video_id(&stream.video_id)));
-                tokio::task::spawn_blocking(move || write_and_enforce_stream_cache(&dir, &path, &bytes));
+                let limit = match cache_settings {
+                    Some(storage) => storage.get_settings().await.max_cache_mb,
+                    None => 250,
+                };
+                tokio::task::spawn_blocking(move || write_and_enforce_stream_cache(&dir, &path, &bytes, limit));
             }
         });
         Ok((buf, meta))
@@ -1000,37 +1048,36 @@ pub struct StreamPlayer {
     recovery_active: Arc<AtomicBool>,
     stable_since: Mutex<Option<std::time::Instant>>,
     recovery_budget: Arc<Mutex<std::collections::HashMap<String, u32>>>,
-    /// Owned transition queue (Paket E). Frontend asks us what plays next; it
-    /// no longer decides. `Preloader.queue` stays a plain Vec for prefetch only.
+    /// Shared with prefetch so duplicate tracks, repeat and shuffle use the same order.
     play_queue: Arc<RwLock<crate::queue::PlayQueue>>,
 }
 
 impl StreamPlayer {
     pub fn new() -> Result<Self> {
         let extractor = YtMusicExtractor::new()?;
-        let preloader = Preloader::new(extractor.clone());
+        let mut preloader = Preloader::new(extractor.clone());
         let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel::<AudioCommand>();
         let app_dir = resolve_app_data_dir();
         let stream_cache_dir = app_dir.join("stream_cache");
-        if let Ok(entries) = std::fs::read_dir(&stream_cache_dir) {
-            for entry in entries.flatten() {
-                if entry.path().extension().and_then(|ext| ext.to_str()) == Some("part") {
-                    let _ = std::fs::remove_file(entry.path());
+        let storage = StorageManager::new(app_dir);
+        preloader.cache_settings = Some(storage.clone());
+        let max_mb = storage.get_settings_sync().map(|s| s.max_cache_mb).unwrap_or(250);
+        // Large caches must not block creation of the mixer or first paint.
+        let _ = std::thread::Builder::new().name("cache-maintenance".into()).spawn(move || {
+            for dir in [stream_cache_dir, std::env::temp_dir().join("rmusic_stream_cache")] {
+                if let Ok(entries) = std::fs::read_dir(&dir) {
+                    for entry in entries.flatten() {
+                        if entry.path().extension().is_some_and(|ext| ext == "part")
+                            && entry.metadata().and_then(|m| m.modified()).ok()
+                                .and_then(|time| time.elapsed().ok()).is_some_and(|age| age.as_secs() > 3600)
+                        {
+                            let _ = std::fs::remove_file(entry.path());
+                        }
+                    }
+                    prune_dir_lru(&dir, stream_budget(max_mb, available_space(&dir)).max(1));
                 }
             }
-        }
-        // Enforce cache cap at startup so a lowered max_cache_mb takes effect even if
-        // no streaming happens this session. Only cache dirs are touched — never the
-        // user's download/offline folder.
-        let storage = StorageManager::new(app_dir);
-        let max_mb = storage.get_settings_sync().map(|s| s.max_cache_mb.max(50)).unwrap_or(250);
-        let _ = std::fs::create_dir_all(&stream_cache_dir);
-        prune_dir_lru(&stream_cache_dir, max_mb * 1024 * 1024);
-        let temp_cache = std::env::temp_dir().join("rmusic_stream_cache");
-        if temp_cache != stream_cache_dir {
-            let _ = std::fs::create_dir_all(&temp_cache);
-            prune_dir_lru(&temp_cache, max_mb * 1024 * 1024);
-        }
+        });
         let downloader = DownloadManager::new(extractor.clone(), storage.clone());
         let initial_settings = storage.get_settings_sync().unwrap_or_default();
         let dsp_settings = Arc::new(Mutex::new(DspSettings {
@@ -1114,6 +1161,8 @@ impl StreamPlayer {
                             if !old_p.empty() && !old_p.is_paused() {
                                 if let Some(h) = active_fade_handle.take() {
                                     h.trigger_fade_out();
+                                    // Keep at most one fading source during rapid skips.
+                                    for (older, _) in fading_players.drain(..) { older.stop(); }
                                     fading_players.push((old_p, h));
                                 } else {
                                     old_p.clear();
@@ -1216,6 +1265,8 @@ impl StreamPlayer {
                             if !old_p.empty() && !old_p.is_paused() {
                                 if let Some(h) = active_fade_handle.take() {
                                     h.trigger_fade_out();
+                                    // Keep at most one fading source during rapid skips.
+                                    for (older, _) in fading_players.drain(..) { older.stop(); }
                                     fading_players.push((old_p, h));
                                 } else {
                                     old_p.clear();
@@ -1486,6 +1537,7 @@ impl StreamPlayer {
                             }
                         }
                         AudioCommand::TogglePause { reply } => {
+                            for (old, _) in fading_players.drain(..) { old.stop(); }
                             let playing = if let Some(ref p) = active_player {
                                 if p.is_paused() {
                                     p.play();
@@ -1640,6 +1692,7 @@ impl StreamPlayer {
 
         Ok(Self {
             extractor,
+            play_queue: preloader.queue.clone(),
             preloader,
             storage,
             downloader,
@@ -1655,7 +1708,6 @@ impl StreamPlayer {
             recovery_active: Arc::new(AtomicBool::new(false)),
             stable_since: Mutex::new(None),
             recovery_budget: Arc::new(Mutex::new(std::collections::HashMap::new())),
-            play_queue: Arc::new(RwLock::new(crate::queue::PlayQueue::from_ids(Vec::new()))),
         })
     }
 
@@ -1663,105 +1715,46 @@ impl StreamPlayer {
         *self.dsp_settings.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    pub fn set_equalizer(&self, bass_db: f32, mid_db: f32, treble_db: f32) {
-        let b = bass_db.clamp(-12.0, 12.0);
-        let m = mid_db.clamp(-12.0, 12.0);
-        let t = treble_db.clamp(-12.0, 12.0);
-        {
+    /// Publish one coherent snapshot without overwriting concurrent normalization or fade changes.
+    pub async fn apply_equalizer(
+        &self,
+        shelves: [f32; 3],
+        bands: Option<[f32; 10]>,
+        preamp: Option<f32>,
+        enabled: Option<bool>,
+        auto_headroom: Option<bool>,
+        crossfeed: Option<f32>,
+        balance: Option<f32>,
+    ) {
+        let [b, m, t] = shelves.map(|v| v.clamp(-12.0, 12.0));
+        let changed = {
             let mut s = self.dsp_settings.lock().unwrap_or_else(|e| e.into_inner());
+            let changed = (s.bass_db, s.mid_db, s.treble_db) != (b, m, t);
             s.bass_db = b;
             s.mid_db = m;
             s.treble_db = t;
-        }
-        let storage = self.storage.clone();
-        if let Ok(handle) = tokio::runtime::Handle::try_current() {
-            handle.spawn(async move {
-                let mut s = storage.get_settings().await;
-                s.eq_bass_db = b;
-                s.eq_mid_db = m;
-                s.eq_treble_db = t;
-                let _ = storage.update_settings(s).await;
-            });
-        } else {
-            std::thread::spawn(move || {
-                if let Ok(rt) = tokio::runtime::Builder::new_current_thread().enable_all().build() {
-                    rt.block_on(async move {
-                        let mut s = storage.get_settings().await;
-                        s.eq_bass_db = b;
-                        s.eq_mid_db = m;
-                        s.eq_treble_db = t;
-                        let _ = storage.update_settings(s).await;
-                    });
-                }
-            });
+            if let Some(values) = bands { s.eq_bands = values.map(|v| v.clamp(-12.0, 12.0)); }
+            if let Some(value) = preamp { s.preamp_db = value.clamp(-12.0, 12.0); }
+            if let Some(value) = enabled { s.eq_enabled = value; }
+            if let Some(value) = auto_headroom { s.auto_headroom = value; }
+            if let Some(value) = crossfeed { s.crossfeed = value.clamp(0.0, 1.0); }
+            if let Some(value) = balance { s.balance = value.clamp(-1.0, 1.0); }
+            changed
+        };
+        if changed {
+            self.storage.update_eq_shelves(b, m, t).await;
         }
     }
 
-    pub fn set_graphic_equalizer(&self, bands: Vec<f32>, preamp_db: f32) {
-        let mut s = self.dsp_settings.lock().unwrap_or_else(|e| e.into_inner());
-        for (dst, value) in s.eq_bands.iter_mut().zip(bands.into_iter()) {
-            *dst = value.clamp(-12.0, 12.0);
-        }
-        s.preamp_db = preamp_db.clamp(-12.0, 12.0);
-    }
-
-    pub fn set_dsp_options(&self, eq_enabled: bool, auto_headroom: bool, crossfeed: f32, balance: f32) {
-        let mut s = self.dsp_settings.lock().unwrap_or_else(|e| e.into_inner());
-        s.eq_enabled = eq_enabled;
-        s.auto_headroom = auto_headroom;
-        s.crossfeed = crossfeed.clamp(0.0, 1.0);
-        s.balance = balance.clamp(-1.0, 1.0);
-    }
-
+    // The settings command owns persistence. A second asynchronous full-settings
+    // write could undo an unrelated change made just after the DSP update.
     pub fn set_audio_normalization(&self, enabled: bool) {
-        {
-            let mut s = self.dsp_settings.lock().unwrap_or_else(|e| e.into_inner());
-            s.normalize = enabled;
-        }
-        let storage = self.storage.clone();
-        if let Ok(handle) = tokio::runtime::Handle::try_current() {
-            handle.spawn(async move {
-                let mut s = storage.get_settings().await;
-                s.audio_normalization = enabled;
-                let _ = storage.update_settings(s).await;
-            });
-        } else {
-            std::thread::spawn(move || {
-                if let Ok(rt) = tokio::runtime::Builder::new_current_thread().enable_all().build() {
-                    rt.block_on(async move {
-                        let mut s = storage.get_settings().await;
-                        s.audio_normalization = enabled;
-                        let _ = storage.update_settings(s).await;
-                    });
-                }
-            });
-        }
+        self.dsp_settings.lock().unwrap_or_else(|e| e.into_inner()).normalize = enabled;
     }
 
     pub fn set_crossfade(&self, seconds: f32) {
-        let s_clamped = seconds.clamp(0.0, 15.0);
-        {
-            let mut s = self.dsp_settings.lock().unwrap_or_else(|e| e.into_inner());
-            s.crossfade_seconds = s_clamped;
-        }
-        let storage = self.storage.clone();
-        if let Ok(handle) = tokio::runtime::Handle::try_current() {
-            handle.spawn(async move {
-                let mut s = storage.get_settings().await;
-                s.crossfade_seconds = s_clamped.round() as u32;
-                let _ = storage.update_settings(s).await;
-            });
-        } else {
-            std::thread::spawn(move || {
-                if let Ok(rt) = tokio::runtime::Builder::new_current_thread().enable_all().build() {
-                    rt.block_on(async move {
-                        let mut s = storage.get_settings().await;
-                        s.crossfade_seconds = s_clamped.round() as u32;
-                        let _ = storage.update_settings(s).await;
-                    });
-                }
-            });
-        }
+        self.dsp_settings.lock().unwrap_or_else(|e| e.into_inner()).crossfade_seconds =
+            seconds.clamp(0.0, 15.0);
     }
 
     pub fn get_audio_devices(&self) -> Vec<AudioDeviceInfo> {
@@ -1909,7 +1902,11 @@ impl StreamPlayer {
             let mut active = self.active_progressive.lock().unwrap_or_else(|e| e.into_inner());
             if self.is_stale(generation) { return Err(anyhow!("Playback request superseded")); }
             active.take().and_then(|prev| {
-                prev.abort("Playback request superseded".to_string());
+                // A complete buffer no longer has a network worker. Keep its last
+                // samples readable for the mixer until its fade-out finishes.
+                if !prev.is_finished() || recovering {
+                    prev.abort("Playback request superseded".to_string());
+                }
                 if recovering { prev.take_alternative().filter(|(m, _, _, _)| m.video_id == video_id) } else { None }
             })
         };
@@ -2432,11 +2429,10 @@ impl StreamPlayer {
     }
 
     pub async fn set_queue_at(&self, video_ids: Vec<String>, index: Option<usize>) {
-        self.preloader.set_queue(video_ids.clone()).await;
         let current_vid = self.current_stream.read().await.as_ref().map(|c| c.video_id.clone());
+        let mut next_q = crate::queue::PlayQueue::from_ids(video_ids);
         let mut q_guard = self.play_queue.write().await;
         let prev_repeat = q_guard.repeat();
-        let mut next_q = crate::queue::PlayQueue::from_ids(video_ids);
         next_q.set_repeat(prev_repeat);
         let selected = index.and_then(|i| next_q.entry_at(i))
             .or_else(|| current_vid.as_deref().and_then(|id| next_q.entry_for_video(id)));
@@ -2489,15 +2485,16 @@ impl StreamPlayer {
             .ok()?;
         let (position_secs, is_playing, _is_empty, active_track_id, active_duration_secs, player_phase, last_error) = rx.await.ok()?;
 
-        let current = self.current_stream.read().await.clone();
-        let (track_id, duration_secs, stream_itag, stream_bitrate, stream_mime_hint) = match current {
+        // Do not clone the signed URL, artwork and metadata on each progress tick.
+        let (track_id, duration_secs, stream_itag, stream_bitrate, stream_mime_hint) =
+            match self.current_stream.read().await.as_ref() {
             Some(c) => {
                 let dur = if c.duration_secs > 0 {
                     c.duration_secs as f32
                 } else {
                     active_duration_secs as f32
                 };
-                (c.video_id, dur, c.itag, c.bitrate, c.mime_hint)
+                (c.video_id.clone(), dur, c.itag, c.bitrate, c.mime_hint.clone())
             }
             None => (active_track_id?, active_duration_secs as f32, 0, 0, String::new()),
         };
@@ -2522,7 +2519,7 @@ impl StreamPlayer {
         let active_complete = self.active_progressive.lock().unwrap_or_else(|e| e.into_inner())
             .as_ref().is_none_or(|b| b.is_finished() && !b.is_failed());
         if active_complete && is_playing && duration_secs > 0.0 && !self.is_buffering.load(Ordering::SeqCst)
-            && self.storage.get_settings_sync().is_some_and(|settings| settings.prefetch_next) {
+            && self.storage.prefetch_enabled() {
             if position_secs >= 3.0 && remaining > 20.0 {
                 // Warm ONLY URL metadata for the next track early (zero CDN byte throttling).
                 for next_id in self.preloader.next_n_after(&track_id, 1).await {
@@ -2773,6 +2770,15 @@ mod tests {
         server.await.unwrap();
         assert_eq!(&body[..], b"abc");
         assert_eq!(total, Some(6));
+    }
+
+    #[test]
+    fn cache_budget_reserves_space_and_honors_user_limit() {
+        let mb = 1024 * 1024;
+        assert_eq!(super::stream_budget(500, Some(128 * mb)), 0);
+        assert_eq!(super::stream_budget(500, Some(512 * mb)), 64 * mb);
+        assert_eq!(super::stream_budget(100, Some(4096 * mb)), 100 * mb);
+        assert_eq!(super::stream_budget(100, None), 100 * mb);
     }
 
     #[test]
@@ -3114,6 +3120,7 @@ mod tests {
     async fn selected_duplicate_advances_from_its_actual_slot() {
         let player = super::StreamPlayer::new().unwrap();
         player.set_queue_at(vec!["a".into(), "b".into(), "a".into(), "c".into()], Some(2)).await;
+        assert_eq!(player.preloader.next_after("a").await.as_deref(), Some("c"));
         assert_eq!(player.queue_next("a").await.as_deref(), Some("c"));
     }
 

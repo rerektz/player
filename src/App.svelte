@@ -1,16 +1,18 @@
 <script lang="ts">
+  import { spellingSuggestion } from './lib/engine/searchRanker';
+  import { dailySelection, localSearch, searchIndex, addListening } from './lib/discovery';
+  import { constrainedNetwork } from './lib/networkQuality';
+  import { readEq, writeEq } from './lib/equalizer';
   import { accountKey, accountRevision } from './lib/accountScope';
   import { drain } from './lib/cloudOutbox';
   import { onMount } from 'svelte';
+  import { createTrackLyrics } from './lib/trackLyrics.svelte';
   import { invoke } from '@tauri-apps/api/core';
   import { listen } from '@tauri-apps/api/event';
   import AmbientBackground from './components/AmbientBackground.svelte';
   import ContextMenu from './components/ContextMenu.svelte';
   import { applyNetworkQuality } from './lib/networkQuality';
   import TrackRow from './components/TrackRow.svelte';
-  import ArtistDetailView from './views/ArtistDetailView.svelte';
-  import CollectionDetailView from './views/CollectionDetailView.svelte';
-  import DownloadsView from './views/DownloadsView.svelte';
   import SleepTimerModal from './components/SleepTimerModal.svelte';
   import CreatePlaylistModal from './components/CreatePlaylistModal.svelte';
   import AddToPlaylistModal from './components/AddToPlaylistModal.svelte';
@@ -18,9 +20,7 @@
   import type { LibraryExportData, HandoffPayload } from './lib/deviceSync';
   import { deviceSync as deviceSyncMgr } from './lib/deviceSync';
   import HomeView from './views/HomeView.svelte';
-  import ExploreView from './views/ExploreView.svelte';
   import SearchView from './views/SearchView.svelte';
-  import LibraryView from './views/LibraryView.svelte';
   import PlayerBar from './components/PlayerBar.svelte';
   import AppSidebar from './components/AppSidebar.svelte';
   import MobileMiniPlayer from './components/MobileMiniPlayer.svelte';
@@ -30,7 +30,7 @@
   import Icon from './components/Icon.svelte';
   import ErrorBoundary from './components/ErrorBoundary.svelte';
   import { loadJSON, saveJSON, loadString, saveString, removeKey } from './lib/storage';
-  import { openTrack, prefetchNextTrack, radioForTrack } from './lib/playback';
+  import { transitionSeconds, openTrack, prefetchNextTrack, radioForTrack } from './lib/playback';
   import { queueWindow, cloudWindow, restoreSelection, type QueueSnapshot } from './lib/queueCheckpoint';
   import { errorMessage, humanizeError } from './lib/errors';
   import { checkForUpdates, type UpdateInfo } from './lib/updater';
@@ -66,8 +66,13 @@
   // memoized & preloaded for instant 1-tap open.
   const memoizeLoader = <T>(fn: () => Promise<T>) => {
     let cached: Promise<T> | null = null;
-    return () => (cached ??= fn());
+    return () => (cached ??= fn().catch(error => { cached = null; throw error; }));
   };
+  const loadExploreView = memoizeLoader(() => import('./views/ExploreView.svelte'));
+  const loadLibraryView = memoizeLoader(() => import('./views/LibraryView.svelte'));
+  const loadDownloadsView = memoizeLoader(() => import('./views/DownloadsView.svelte'));
+  const loadArtistDetailView = memoizeLoader(() => import('./views/ArtistDetailView.svelte'));
+  const loadCollectionDetailView = memoizeLoader(() => import('./views/CollectionDetailView.svelte'));
   const loadSettingsModal = memoizeLoader(() => import('./components/SettingsModal.svelte'));
   const loadAudioFxModal = memoizeLoader(() => import('./components/AudioFxModal.svelte'));
   const loadConnectedDevicesModal = memoizeLoader(() => import('./components/ConnectedDevicesModal.svelte'));
@@ -95,9 +100,7 @@
     AlbumInfo,
     PlaylistInfo,
     ResolvedStream,
-    TrackLyrics,
     PlayerStateUpdate,
-    LyricLine,
     SearchAllResult,
     HomeFeedData,
     HomeShelf,
@@ -359,7 +362,13 @@
 
   // High Performance Mode strips UI animation cost on weak devices.
   $effect(() => {
-    document.documentElement.classList.toggle('hp-mode', !!appSettings.high_performance_mode);
+    const reduce = window.matchMedia('(prefers-reduced-motion: reduce)');
+    const manual = appSettings.high_performance_mode;
+    const lowMemory = ((navigator as Navigator & { deviceMemory?: number }).deviceMemory ?? 8) <= 2;
+    const update = () => document.documentElement.classList.toggle('hp-mode', manual || reduce.matches || lowMemory);
+    update();
+    reduce.addEventListener('change', update);
+    return () => reduce.removeEventListener('change', update);
   });
 
   let settings = $state<LegacySettings>(library.getSettings());
@@ -442,29 +451,42 @@
   let volume = $state(0.85);
   let isMuted = $state(false);
 
-  // Audio ticks arrive ~10x/s; extrapolate locally every frame so lyric highlight
-  // moves smoothly instead of stepping in 100ms jumps.
-  let lyricPos = $state(0);
-  let lastTickPos = 0;
+  // Native ticks suffice for the artwork preview. Interpolate only for visible lyrics.
+  let pageVisible = $state(typeof document !== 'undefined' && !document.hidden);
+  let lyricOffset = $state(0);
+  let lyricPos = $derived(positionSecs + lyricOffset);
   let lastTickAt = 0;
 
   function syncLyricPos(pos: number) {
     positionSecs = pos;
-    lyricPos = pos;
-    lastTickPos = pos;
+    lyricOffset = 0;
     lastTickAt = performance.now();
   }
 
   $effect(() => {
-    if (!isPlaying || isScrubbing) return;
+    const visibleLyrics = (showMobileNowPlaying && mobilePlayerSubMode === 'lyrics') ||
+      (showLyricsPanel && rightDrawerTab === 'lyrics');
+    if (!visibleLyrics || !pageVisible || !isPlaying || isBuffering || isScrubbing || remoteTargetDeviceId) return;
     let raf = 0;
     const step = (now: number) => {
-      const next = lastTickPos + Math.max(0, now - lastTickAt) / 1000;
-      lyricPos = durationSecs > 0 ? Math.min(durationSecs, next) : next;
+      const elapsed = Math.max(0, now - lastTickAt) / 1000;
+      // A delayed tick or stalled stream must not advance to the next line indefinitely.
+      lyricOffset = Math.min(0.15, elapsed, durationSecs > 0 ? Math.max(0, durationSecs - positionSecs) : Infinity);
       raf = requestAnimationFrame(step);
     };
     raf = requestAnimationFrame(step);
-    return () => cancelAnimationFrame(raf);
+    return () => {
+      cancelAnimationFrame(raf);
+      lyricOffset = 0;
+    };
+  });
+
+  $effect(() => {
+    if (!remoteTargetDeviceId || !isPlaying || isScrubbing) return;
+    const timer = setInterval(() => {
+      positionSecs = durationSecs > 0 ? Math.min(durationSecs, positionSecs + 0.5) : positionSecs + 0.5;
+    }, 500);
+    return () => clearInterval(timer);
   });
 
   // Track Popover Context Menu & Sleep Timer Runes
@@ -480,22 +502,12 @@
   // Real Downloads & Offline State
   let activeDownloads = $state<DownloadProgress[]>([]);
 
-  // Lyrics Runes
-  let lyricsLines = $state<LyricLine[]>([]);
-  let lyricsSynced = $state(false);
-  let lyricsFooter = $state('');
-  let lyricsLoading = $state(false);
-  let lyrics = $derived<TrackLyrics | null>(
-    currentTrack ? ({
-      video_id: currentTrack.id,
-      synced: lyricsSynced,
-      // Unsynced lyrics render as plain text; only real LRC timestamps drive highlighting.
-      lines: lyricsSynced ? lyricsLines : [],
-      source_footer: lyricsFooter,
-      plain_lyrics: lyricsLines.map(l => l.text).join('\n'),
-      sync_type: lyricsSynced ? 'synced' : 'plain'
-    } as any) : null
-  );
+  const trackLyrics = createTrackLyrics(() => currentTrack, () => currentStream?.video_id);
+  let lyricsLines = $derived(trackLyrics.source?.lines ?? []);
+  let lyricsSynced = $derived(trackLyrics.source?.synced ?? false);
+  let lyricsFooter = $derived(trackLyrics.source?.source_footer ?? '');
+  let lyricsLoading = $derived(trackLyrics.loading);
+  let lyrics = $derived(trackLyrics.lyrics);
 
   // Local Library & Offline State
   let localPlaylists = $state<LocalPlaylist[]>([]);
@@ -639,7 +651,6 @@
       volume = data.volume;
     }
     isLiked = library.isLiked(data.currentTrack.id);
-    loadLyrics(data.currentTrack);
     // Reopening twice without pressing Play must not invalidate the checkpoint.
     syncRustQueue(false);
     // currentStream stays null → isPlaying stays false → no autoplay.
@@ -914,13 +925,23 @@
     e?.stopPropagation();
     closeTrackMenu();
     showToast(`Starting Radio from "${track.title}"...`);
+    const request = playRequestId;
     try {
-      const radioTracks = await invoke<TrackInfo[]>('fetch_radio', { videoId: track.id });
-      if (radioTracks.length > 0) {
-        tracks = [track, ...radioTracks.filter(t => t.id !== track.id)];
-        selectTrack(0, tracks);
-        showToast(`Radio loaded (${tracks.length} tracks)`);
+      const radioTracks = await smartQueueManager.getNextMultiSeedRadio(invoke, track, [], false);
+      if (request !== playRequestId) return;
+      if (!radioTracks.length) {
+        showToast('No new radio tracks found');
+        return;
       }
+      tracks = [track, ...radioTracks];
+      if (currentTrack?.id === track.id && currentStream?.video_id === track.id) {
+        queueIndex = 0;
+        syncRustQueue();
+        if (!isPlaying) await togglePlay();
+      } else {
+        selectTrack(0, tracks);
+      }
+      showToast(`Radio loaded (${tracks.length} tracks)`);
     } catch (err) {
       console.error('[radio]', err);
       showToast(errorMessage(err, 'memuat radio'));
@@ -955,6 +976,7 @@
       currentStream = stream;
       if (stream.duration_secs > 0) durationSecs = stream.duration_secs;
       isPlaying = true;
+      smartQueueManager.logTrackPlayed(t);
       tasteProfile.recordPlayStart(t);
       tasteVersion++;
       library.recordRecentlyPlayed(t);
@@ -1080,6 +1102,7 @@
       currentStream = stream;
       if (stream.duration_secs > 0) durationSecs = stream.duration_secs;
       isPlaying = true;
+      smartQueueManager.logTrackPlayed(t);
       tasteProfile.recordPlayStart(t);
       tasteVersion++;
       library.recordRecentlyPlayed(t);
@@ -1168,6 +1191,7 @@
   let lastNonZeroVolume = 0.8;
 
   function handleKeydown(e: KeyboardEvent) {
+    if (driving && e.key === 'Escape') { driving = false; return; }
     const target = e.target as HTMLElement;
     const activeEl = typeof document !== 'undefined' ? document.activeElement as HTMLElement : null;
     const isTyping = (target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.isContentEditable)) ||
@@ -1543,6 +1567,8 @@
 
   function handleUpdateSettings(newSt: AppSettings) {
     const regionChanged = (newSt.music_region || 'ID') !== (appSettings.music_region || 'ID');
+    saveString('rmusic_crossfade', String(newSt.crossfade_seconds));
+    saveString('rmusic_eq_norm', String(newSt.audio_normalization));
     const normalizationChanged = appSettings.audio_normalization !== newSt.audio_normalization;
     appSettings = newSt;
     if (isYtLoggedIn) syncUserStateToCloud({ settings: newSt });
@@ -1911,12 +1937,39 @@
     }
   }
 
-  function handleSearchInput() {
+  const catalogIndex = $derived.by(() => {
+    const offline = downloadedTracks.map(d => ({
+      id: d.video_id, title: d.title, artist: d.artist, album: d.album,
+      duration_secs: d.duration_secs || 0, thumbnail_url: d.cover_data_url || ''
+    }));
+    const onlyOffline = offlineModeOnly || !isOnline;
+    const libraryTracks = onlyOffline ? offline :
+      [...realRecentlyPlayed, ...favoriteTracks, ...offline, ...localPlaylists.flatMap(p => p.tracks),
+       ...dailyMixes.flatMap(m => m.tracks), ...(homeFeed?.tracks ?? [])];
+    return searchIndex(libraryTracks);
+  });
+  function instantTracks(q: string) {
+    return localSearch(q, catalogIndex, offlineModeOnly || !isOnline);
+  }
+
+  function invalidateSearch() {
     clearTimeout(searchDebounceTimer);
-    if (!searchQuery.trim()) {
-      suggestions = [];
-      return;
-    }
+    suggestionRequestId++;
+    searchRequestId++;
+    suggestions = [];
+    isSearching = false;
+    searchResult = { tracks: [], albums: [], artists: [], playlists: [] };
+  }
+
+  function handleSearchInput(event?: Event) {
+    if (event) searchQuery = (event.currentTarget as HTMLInputElement).value;
+    invalidateSearch();
+    if (!searchQuery.trim()) return;
+    const local = instantTracks(searchQuery);
+    if (activeNav === 'search') searchResult.tracks = local;
+    const hints = local.slice(0, 3).map(t => t.title + ' ' + t.artist);
+    suggestions = hints;
+    if (offlineModeOnly || !isOnline) return;
     searchDebounceTimer = setTimeout(async () => {
       const query = searchQuery;
       const seq = ++suggestionRequestId;
@@ -1924,37 +1977,65 @@
         const res = await invoke<string[]>('search_suggestions', { query });
         // Drop responses for queries the user already moved past.
         if (seq !== suggestionRequestId || query !== searchQuery) return;
-        suggestions = res;
+        suggestions = [...new Set([...hints, ...res])].slice(0, 7);
       } catch {
-        if (seq === suggestionRequestId) suggestions = [];
+        if (seq === suggestionRequestId) suggestions = hints;
       }
     }, 180);
   }
 
   async function executeSearch(queryToUse?: string) {
     const q = (queryToUse !== undefined ? queryToUse : searchQuery).trim();
+    invalidateSearch();
     if (!q) {
       navigateTo('search');
       return;
     }
     recordRecentSearch(q);
     searchQuery = q;
-    suggestions = [];
-    suggestionRequestId++;
     isSearching = true;
     errorMsg = null;
     navigateTo('search');
 
-    const requestId = ++searchRequestId;
-    try {
-      const rawRes = await invoke<SearchAllResult>('search_all', { query: q });
-      if (requestId !== searchRequestId) return;
-      searchResult = searchRanker.reRankSearchResults(rawRes, q);
-    } catch (e) {
-      if (requestId !== searchRequestId) return;
-      errorMsg = humanizeError(e, 'mencari lagu').detail;
-    } finally {
+    const local = instantTracks(q);
+    searchResult.tracks = local;
+    if (offlineModeOnly || !isOnline) {
       isSearching = false;
+      if (!local.length) showToast('No downloaded songs match');
+      return;
+    }
+    const requestId = ++searchRequestId;
+    const searchOwner = accountRevision();
+    try {
+      let rawRes = await invoke<SearchAllResult>('search_all', { query: q });
+      if (requestId !== searchRequestId || searchOwner !== accountRevision()) return;
+      if (!local.length && !rawRes.tracks.length && !rawRes.albums.length && !rawRes.artists.length && !rawRes.playlists.length) {
+        const options = await invoke<string[]>('search_suggestions', { query: q }).catch(() => []);
+        if (requestId !== searchRequestId || searchOwner !== accountRevision()) return;
+        const correction = spellingSuggestion(q, options);
+        if (correction) {
+          rawRes = await invoke<SearchAllResult>('search_all', { query: correction });
+          if (requestId === searchRequestId && rawRes.tracks.length) showToast('Showing results for ' + correction);
+        }
+      }
+      if (requestId !== searchRequestId || searchOwner !== accountRevision()) return;
+      const ranked = searchRanker.reRankSearchResults({ ...rawRes, tracks: [...rawRes.tracks, ...local] }, q);
+      // Keep literal lyric matches visible even when their titles do not contain the query.
+      const ids = new Set(local.map(t => t.id));
+      const bestLocal = ranked.tracks.find(t => ids.has(t.id));
+      if (bestLocal && ranked.tracks.indexOf(bestLocal) > 3) {
+        ranked.tracks.splice(ranked.tracks.indexOf(bestLocal), 1);
+        ranked.tracks.splice(3, 0, bestLocal);
+      }
+      searchResult = ranked;
+      if (!ranked.tracks.length && !ranked.albums.length && !ranked.artists.length && !ranked.playlists.length)
+        showToast('No matches found');
+    } catch (e) {
+      if (requestId !== searchRequestId || searchOwner !== accountRevision()) return;
+      if (!local.length) errorMsg = humanizeError(e, 'mencari lagu').detail;
+      else showToast('Showing local matches');
+    } finally {
+      if (requestId === searchRequestId) isSearching = false;
     }
   }
 
@@ -1965,6 +2046,11 @@
     if (index < 0 || index >= tracks.length) return;
 
     const selected = tracks[index];
+    resumeAfterDisconnect = null;
+    if (!remoteTargetDeviceId && offlineModeOnly && !downloadedTracks.some(d => d.video_id === selected.id)) {
+      showToast('Offline Mode is enabled - only downloaded tracks can be played');
+      return;
+    }
     if (!forceRestart && currentTrack?.id === selected.id) {
       if (isBuffering) return;
       if (currentStream?.video_id === selected.id) {
@@ -1995,14 +2081,8 @@
     playAbortController = controller;
 
     queueIndex = index;
-    if (offlineModeOnly && !downloadedTracks.some(d => d.video_id === selected.id)) {
-      showToast('Offline Mode is enabled — only downloaded tracks can be played');
-      isBuffering = false;
-      isPlaying = false;
-      return;
-    }
 
-    const prevTrack = currentTrack;
+    const prevTrack = !currentStream || currentTrack?.id === lastEndedTrackId ? null : currentTrack;
     const prevPos = positionSecs;
     const prevDur = durationSecs;
 
@@ -2019,15 +2099,10 @@
     isPlaying = true;
     isLiked = favoriteTracks.some(t => t.id === selected.id);
 
-    // Prepare silent start if crossfade/fade-in is configured
-    if (appSettings.crossfade_seconds > 0) {
-      invoke('set_volume', { volume: 0 }).catch(() => {});
-    }
-
     // Start play_track directly without a competing duplicate pre_resolve_stream request.
     const streamPromise = openTrack(selected.id, controller.signal, () => {
       if (reqId === playRequestId) showToast('Mencoba memutar ulang...');
-    }, startSecs);
+    }, startSecs, startSecs > 0 ? 0 : transitionSeconds(appSettings.crossfade_seconds, prevTrack, selected));
 
     // Sync full playlist order once (preserves repeat mode and keeps track positions intact).
     syncRustQueue();
@@ -2043,8 +2118,6 @@
         tasteProfile.recordTrackEvent(prevTrack, 'valid_stream', prevPos, prevDur);
       }
     }
-    smartQueueManager.logTrackPlayed(selected);
-    playsSinceHomeRefresh++;
     syncNativeMediaSession(selected, true, selected.duration_secs || 0, 0);
 
     try {
@@ -2053,9 +2126,9 @@
       currentStream = stream;
       if (stream.duration_secs > 0) durationSecs = stream.duration_secs;
       isPlaying = true;
-      applyFadeIn(volume, appSettings.crossfade_seconds);
       syncNativeMediaSession(selected, true, durationSecs, startSecs);
-      loadLyrics(selected);
+      smartQueueManager.logTrackPlayed(selected);
+      playsSinceHomeRefresh++;
       tasteProfile.recordPlayStart(selected);
       tasteVersion++;
       library.recordRecentlyPlayed(selected);
@@ -2069,6 +2142,7 @@
       console.error('[play_track]', err);
       invoke('stop').catch(e => console.warn('Gagal membersihkan stream', e));
       const he = humanizeError(err, 'playing track');
+      if (!isOnline && he.recoverable) resumeAfterDisconnect = { id: selected.id, request: reqId, at: Date.now() };
       errorMsg = he.detail;
       showToast(he.message);
       isPlaying = false;
@@ -2081,6 +2155,7 @@
   }
 
   async function togglePlay() {
+    resumeAfterDisconnect = null;
     if (remoteTargetDeviceId) {
       isPlaying = !isPlaying;
       void sendConnectCommand({ type: 'toggle_play', targetDeviceId: remoteTargetDeviceId });
@@ -2127,7 +2202,6 @@
           if (stream.duration_secs > 0) durationSecs = stream.duration_secs;
           positionSecs = resumePos;
           isPlaying = true;
-          applyFadeIn(volume, appSettings.crossfade_seconds);
           syncNativeMediaSession(currentTrack, true, durationSecs, positionSecs);
         } catch (err: any) {
           if (reqId !== playRequestId) return;
@@ -2172,56 +2246,20 @@
   }
 
   let isCrossfading = false;
-  let fadeInTimer: any = null;
+  let resumeAfterDisconnect: { id: string; request: number; at: number } | null = null;
 
   // Play a track through the standard selectTrack pipeline (buffer/currentStream/lyrics/
   // queue all stay consistent) and optionally seek into it. Party-sync and device-handoff
   // used to call play_track directly, which could leave isBuffering stuck or currentStream
   // out of sync with the tick-track guard.
   async function playTrackFresh(trackInput: TrackInfo, seekPos = 0): Promise<boolean> {
-    let played = false;
-    try {
-      await selectTrack(0, [trackInput], true);
-      played = currentTrack?.id === trackInput.id;
-    } catch {
-      // selectTrack handles its own errors/toasts; fall through.
-    }
-    if (played && seekPos > 2) {
-      // selectTrack awaits stream resolve; a short delay lets the seek land cleanly.
-      await new Promise((r) => setTimeout(r, 600));
-      if (currentTrack?.id !== trackInput.id) return false;
-      await invoke('seek_to', { seconds: seekPos }).catch(() => {});
-      positionSecs = seekPos;
-    }
-    return played;
+    await selectTrack(0, [trackInput], true, Math.max(0, seekPos || 0));
+    return currentTrack?.id === trackInput.id && currentStream?.video_id === trackInput.id;
   }
 
   function getNormalizedVolume(raw: number): number {
     if (isMuted) return 0;
     return Math.pow(Math.max(0, Math.min(1, raw)), 2.2);
-  }
-
-  function applyFadeIn(targetVol: number, fadeSecs: number) {
-    if (fadeInTimer) clearInterval(fadeInTimer);
-    const eff = getNormalizedVolume(targetVol);
-    if (fadeSecs <= 0 || eff <= 0) {
-      invoke('set_volume', { volume: eff }).catch(() => {});
-      return;
-    }
-    const duration = Math.min(fadeSecs, 2.5);
-    const steps = 15;
-    const intervalMs = (duration * 1000) / steps;
-    let step = 0;
-    invoke('set_volume', { volume: 0 }).catch(() => {});
-    fadeInTimer = setInterval(() => {
-      step++;
-      const current = (step / steps) * eff;
-      invoke('set_volume', { volume: current }).catch(() => {});
-      if (step >= steps) {
-        clearInterval(fadeInTimer);
-        fadeInTimer = null;
-      }
-    }, intervalMs);
   }
 
   async function applyShuffleToQueue(mode: 'smart' | 'enhanced') {
@@ -2265,6 +2303,41 @@
       repeatMode = 'off';
       invoke('set_queue_repeat', { mode: 'off' }).catch(() => {});
       showToast('Repeat off');
+    }
+  }
+
+  let driving = $state(false);
+  function makePersonalMix() {
+    return dailySelection([
+      ...topPicksCurated, ...dailyMixes.flatMap(m => m.tracks), ...(homeFeed?.tracks || []),
+      ...realRecentlyPlayed, ...localPlaylists.flatMap(p => p.tracks)
+    ], favoriteTracks);
+  }
+
+  function usePersonalMix(action: 'play' | 'save' | 'download') {
+    const mix = makePersonalMix();
+    if (!mix.length) { showToast('Listen to a few songs first'); return; }
+    if (action === 'play' && offlineModeOnly) {
+      const saved = new Set(downloadedTracks.map(d => d.video_id));
+      const offline = mix.filter(t => saved.has(t.id));
+      if (offline.length) void selectTrack(0, offline, true);
+      else showToast('No tracks from this mix are offline yet');
+      return;
+    }
+    if (action === 'download') {
+      const ids = new Set([...downloadedTracks, ...activeDownloads].map(d => d.video_id));
+      const picks = mix.filter(t => !ids.has(t.id)).slice(0, 5);
+      if (!picks.length) { showToast('Already offline or queued'); return; }
+      if (!isOnline || offlineModeOnly) { showToast('Downloads need a connection'); return; }
+      if (constrainedNetwork()) { showToast('Use an unrestricted connection for Smart Download'); return; }
+      void downloadAllBatch(picks);
+    } else if (action === 'save') {
+      const playlist = library.createPlaylist('Daily Mix · ' + new Date().toLocaleDateString(), undefined, mix);
+      refreshLibrary();
+      if (isYtLoggedIn) syncPlaylistToCloud(playlist);
+      openLocalPlaylist(playlist);
+    } else {
+      void selectTrack(0, mix, true);
     }
   }
 
@@ -2409,20 +2482,14 @@
   }
 
   async function handleNext() {
+    resumeAfterDisconnect = null;
     if (remoteTargetDeviceId) {
       void sendConnectCommand({ type: 'next', targetDeviceId: remoteTargetDeviceId });
       return;
     }
     if (tracks.length === 0) return;
-    if (shuffleMode !== 'off') {
-      // Smart/Enhanced AI shuffle regenerate the list (auto-recommendation, not a
-      // user-built permutation): they stay frontend-owned. Plain shuffle off is
-      // owned by the core PlayQueue so next is duplicate- and repeat-aware.
-      const candidates = tracks.length > 1 ? tracks.map((_, i) => i).filter(i => i !== queueIndex) : [0];
-      const nextIdx = candidates[Math.floor(Math.random() * candidates.length)];
-      selectTrack(nextIdx);
-      return;
-    }
+    // The shuffled queue is already in playback order. Follow it so next,
+    // prefetch and the visible queue never choose three different songs.
     const endedRequest = playRequestId;
     const target = await coreNextIndex();
     if (endedRequest !== playRequestId) return;
@@ -2432,7 +2499,7 @@
     }
     // Core says clean end (repeat off, nothing after). If radio/infinity is on,
     // keep extending — that's frontend recommendation, not a user queue decision.
-    if (currentTrack) {
+    if (isInfinity && currentTrack && !offlineModeOnly && isOnline) {
       try {
         const newOnes = await smartQueueManager.getNextMultiSeedRadio(invoke, currentTrack, tracks);
         if (endedRequest !== playRequestId) return;
@@ -2443,14 +2510,11 @@
           return;
         }
       } catch {}
-      if (tracks.length > 0) {
-        selectTrack(0);
-        return;
-      }
     }
   }
 
   function handlePrev() {
+    resumeAfterDisconnect = null;
     if (remoteTargetDeviceId) {
       void sendConnectCommand({ type: 'prev', targetDeviceId: remoteTargetDeviceId });
       return;
@@ -2507,32 +2571,6 @@
     setVolume(val);
   }
 
-  let lyricsRequestId = 0;
-  async function loadLyrics(track: TrackInfo) {
-    const reqId = ++lyricsRequestId;
-    lyricsLoading = true;
-    lyricsLines = [];
-    lyricsSynced = false;
-    lyricsFooter = '';
-    try {
-      const res = await invoke<TrackLyrics>('fetch_track_lyrics', {
-        videoId: track.id,
-        title: track.title,
-        artist: track.artist,
-        durationSecs: track.duration_secs || 180
-      });
-      if (reqId !== lyricsRequestId) return; // track changed mid-fetch
-      lyricsLines = res.lines;
-      lyricsSynced = res.synced;
-      lyricsFooter = res.source_footer || '';
-    } catch {
-      if (reqId !== lyricsRequestId) return;
-      lyricsLines = [];
-    } finally {
-      if (reqId === lyricsRequestId) lyricsLoading = false;
-    }
-  }
-
   async function handleTrackEnded() {
     if (currentTrack) {
       tasteProfile.recordTrackEvent(currentTrack, 'completion', positionSecs, durationSecs);
@@ -2576,7 +2614,7 @@
     }
     // Queue is exhausted and repeat is off. Extend via radio only when the user
     // left infinity on (auto-recommendation, separate from the user-built queue).
-    if (isInfinity && currentTrack) {
+    if (isInfinity && currentTrack && !offlineModeOnly && isOnline) {
       isLoadingRadio = true;
       try {
         const newOnes = await smartQueueManager.getNextMultiSeedRadio(invoke, currentTrack, tracks);
@@ -2900,6 +2938,7 @@
         smartQueueManager.resetSession();
         topPicksCurated = [];
         dailyMixes = [];
+        invalidateSearch();
         durationSecs = 0;
         isBuffering = false;
         isLiked = false;
@@ -2953,7 +2992,8 @@
             if (remoteTargetDeviceId !== st.deviceId) return;
             isPlaying = st.isPlaying;
             if (!isScrubbing) {
-              positionSecs = Number(st.positionSecs) || 0;
+              const delay = st.isPlaying ? Math.min(2, Math.max(0, Date.now() - st.sentAt) / 1000) : 0;
+              positionSecs = Math.min(st.durationSecs > 0 ? st.durationSecs : Infinity, Math.max(0, st.positionSecs + delay));
             }
             if (st.durationSecs > 0) {
               durationSecs = st.durationSecs;
@@ -3021,8 +3061,12 @@
 
     // Re-apply the quality ceiling when the network type changes mid-session.
     const netConn: any = (navigator as any).connection;
+    let qualityTimer: ReturnType<typeof setTimeout>;
     const onNetConnChange = () => {
-      applyNetworkQuality(appSettings.streaming_quality, appSettings.mobile_streaming_quality || 'medium').catch(() => {});
+      clearTimeout(qualityTimer);
+      qualityTimer = setTimeout(() => {
+        applyNetworkQuality(appSettings.streaming_quality, appSettings.mobile_streaming_quality || 'medium').catch(() => {});
+      }, constrainedNetwork() ? 200 : 2500);
     };
     if (netConn?.addEventListener) {
       netConn.addEventListener('change', onNetConnChange);
@@ -3100,12 +3144,20 @@
       }
     };
 
+    let listeningAt = 0;
+    let listeningSeconds = 0;
+    let listeningTrack = '';
+    const flushListening = () => {
+      if (listeningSeconds > 0) addListening(listeningSeconds, 0);
+      listeningSeconds = 0;
+    };
     // Persist playback checkpoint when the page is hidden or closed.
-    const saveCheckpointOnHide = () => savePlaybackSession(true);
+    const saveCheckpointOnHide = () => { flushListening(); savePlaybackSession(true); };
     window.addEventListener('pagehide', saveCheckpointOnHide);
     const onVisChange = () => {
+      pageVisible = !document.hidden;
       if (document.visibilityState === 'hidden') {
-        savePlaybackSession(true);
+        saveCheckpointOnHide();
       } else if (document.visibilityState === 'visible' && isYtLoggedIn) {
         if (connectStatus === 'connected') requestDeviceDiscovery();
         else reconnectRealtime();
@@ -3114,6 +3166,7 @@
     document.addEventListener('visibilitychange', onVisChange);
 
     window.__onAndroidBackPressed = () => {
+      if (driving) { driving = false; return true; }
       if (activeMenuTrack) {
         closeTrackMenu();
         return true;
@@ -3170,20 +3223,20 @@
         showSettingsModal = false;
         return true;
       }
-      if (showLyricsPanel) {
-        showLyricsPanel = false;
-        return true;
-      }
-      if (showZenPlayer) {
-        showZenPlayer = false;
-        return true;
-      }
       if (showMobileNowPlaying) {
         if (mobilePlayerSubMode !== 'artwork') {
           mobilePlayerSubMode = 'artwork';
           return true;
         }
         showMobileNowPlaying = false;
+        return true;
+      }
+      if (showLyricsPanel) {
+        showLyricsPanel = false;
+        return true;
+      }
+      if (showZenPlayer) {
+        showZenPlayer = false;
         return true;
       }
       if (viewingLocalPlaylist) {
@@ -3216,41 +3269,12 @@
         }
       }
       invoke('set_volume', { volume: getNormalizedVolume(volume) }).catch(() => {});
-      const eqEnabled = loadString('rmusic_eq_enabled') !== 'false';
-      const autoHeadroom = loadString('rmusic_eq_auto_headroom') !== 'false';
-      const crossfeed = Number(loadString('rmusic_eq_crossfeed') || 0);
-      const balance = Number(loadString('rmusic_eq_balance') || 0);
-      const b = Number(loadString('rmusic_eq_bass') || 0);
-      const m = Number(loadString('rmusic_eq_mid') || 0);
-      const tr = Number(loadString('rmusic_eq_treble') || 0);
-      const preamp = Number(loadString('rmusic_eq_preamp') || 0);
-      let bands: number[] = Array(10).fill(0);
-      try {
-        const rawBands = loadString('rmusic_eq_bands');
-        if (rawBands) {
-          const parsed = JSON.parse(rawBands);
-          if (Array.isArray(parsed) && parsed.length === 10) {
-            bands = parsed.map((v) => (Number.isFinite(Number(v)) ? Number(v) : 0));
-          }
-        }
-      } catch {}
+      const { activePreset: _preset, ...eq } = readEq(loadString);
+      const { eqEnabled, bass, mid, treble, preamp, bands, crossfeed, balance } = eq;
       isDspActive =
-        (eqEnabled && (b !== 0 || m !== 0 || tr !== 0 || preamp !== 0 || bands.some((v) => Math.abs(v) > 0.05))) ||
-        crossfeed >= 0.01 ||
-        Math.abs(balance) >= 0.01;
-      if (isDspActive || !eqEnabled || !autoHeadroom) {
-        invoke('set_equalizer', {
-          bass: b,
-          mid: m,
-          treble: tr,
-          bands,
-          preamp,
-          eqEnabled,
-          autoHeadroom,
-          crossfeed,
-          balance
-        }).catch(() => {});
-      }
+        (eqEnabled && (bass !== 0 || mid !== 0 || treble !== 0 || preamp !== 0 || bands.some(v => Math.abs(v) > 0.05))) ||
+        crossfeed >= 0.01 || Math.abs(balance) >= 0.01;
+      writeEq(eq).catch(() => showToast('Could not restore EQ'));
       const spd = Number(loadString('rmusic_speed') || 1.0);
       if (spd > 0 && spd !== 1.0) {
         invoke('set_playback_speed', { speed: spd }).catch(() => {});
@@ -3272,6 +3296,13 @@
     window.addEventListener('click', closeTrackMenu);
     const onOnline = () => {
       isOnline = true;
+      onNetConnChange();
+      const pending = resumeAfterDisconnect;
+      resumeAfterDisconnect = null;
+      if (pending && pending.id === currentTrack?.id && pending.request === playRequestId &&
+          Date.now() - pending.at < 120000 && !isPlaying && !isBuffering && !remoteTargetDeviceId && !offlineModeOnly) {
+        void togglePlay();
+      }
       if (isYtLoggedIn) {
         flushCloudSyncIfDirty().then(refreshLibrary).catch(e => console.warn('Sinkronisasi tertunda', e));
         if (connectStatus === 'connected') requestDeviceDiscovery();
@@ -3288,6 +3319,22 @@
       if (!currentStream && (isBuffering || playerPhase === 'paused')) return;
       if (currentTrack && u.track_id && u.track_id !== currentTrack.id && u.track_id !== currentStream?.video_id) {
         return;
+      }
+      const now = performance.now();
+      if (u.is_playing && !u.is_buffering && u.track_id) {
+        if (listeningTrack !== u.track_id) {
+          flushListening();
+          addListening(0, 1);
+          listeningTrack = u.track_id;
+        } else if (listeningAt) {
+          listeningSeconds += Math.min(1, (now - listeningAt) / 1000);
+          if (listeningSeconds >= 30) flushListening();
+        }
+        listeningAt = now;
+      } else if (listeningAt) {
+        flushListening();
+        listeningAt = 0;
+        if (u.is_ended) listeningTrack = '';
       }
       const wasPlaying = isPlaying;
       if (!isScrubbing) {
@@ -3330,6 +3377,7 @@
       const nextIdx = queueIndex + 1;
       if (
         u.is_playing &&
+        appSettings.prefetch_next && !offlineModeOnly && isOnline && !constrainedNetwork() &&
         durationSecs > 10 &&
         positionSecs >= 1.0 &&
         nextIdx < tracks.length
@@ -3344,17 +3392,25 @@
           }
         }
       }
+      const transition = transitionSeconds(appSettings.crossfade_seconds, currentTrack,
+        tracks[nextIdx] ?? (repeatMode === 'all' ? tracks[0] : undefined));
       if (
-        appSettings.crossfade_seconds > 0 &&
-        wasPlaying &&
+        transition > 0 &&
+        repeatMode !== 'one' && sleepTimerMinutes !== -1 && !isScrubbing &&
+        (nextIdx < tracks.length || (repeatMode === 'all' && tracks.length > 1)) &&
+        !u.is_ended && wasPlaying &&
         u.is_playing &&
         durationSecs > 15 &&
-        positionSecs >= durationSecs - appSettings.crossfade_seconds &&
+        positionSecs >= durationSecs - transition &&
         !isCrossfading
       ) {
         isCrossfading = true;
-        handleNext();
-        setTimeout(() => { isCrossfading = false; }, (appSettings.crossfade_seconds + 1) * 1000);
+        const request = playRequestId;
+        void coreNextIndex().then(target => {
+          if (target !== null && request === playRequestId && isPlaying && !isScrubbing) {
+            return selectTrack(target, undefined, true);
+          }
+        }).finally(() => { isCrossfading = false; });
       }
       // Clean end is now decided solely by the core (PlayerPhase::Ended). No
       // position-based near-end heuristic here: it made pauses near the end and
@@ -3423,6 +3479,7 @@
     const unlistenRecoveryExhausted = listen<string>('player://recovery-exhausted', (event) => {
       const failedTrackId = event.payload;
       if (currentStream && currentTrack && currentTrack.id === failedTrackId && lastEndedTrackId !== failedTrackId) {
+        if (!isOnline) resumeAfterDisconnect = { id: failedTrackId, request: playRequestId, at: Date.now() };
         lastEndedTrackId = failedTrackId;
         currentStream = null;
         isBuffering = isPlaying = false;
@@ -3431,17 +3488,8 @@
       }
     });
 
-    // Smooth local progress interpolation when controlling a remote device
-    const remoteProgressTimer = setInterval(() => {
-      if (remoteTargetDeviceId && isPlaying && !isScrubbing) {
-        positionSecs = durationSecs > 0
-          ? Math.min(durationSecs, positionSecs + 0.5)
-          : positionSecs + 0.5;
-      }
-    }, 500);
-
     return () => {
-      clearInterval(remoteProgressTimer);
+      flushListening();
       unlistenState.then(f => f());
       unlistenDl.then(f => f());
       unlistenBack.then(f => f());
@@ -3456,6 +3504,7 @@
       unlistenTrayNext.then(f => f());
       unlistenTrayPrev.then(f => f());
       if (netConn?.removeEventListener) netConn.removeEventListener('change', onNetConnChange);
+      clearTimeout(qualityTimer);
       window.removeEventListener('online', onOnline);
       window.removeEventListener('offline', onOffline);
       if (handoffTimeout) clearTimeout(handoffTimeout);
@@ -3468,7 +3517,6 @@
       if (sleepTimerInterval) clearInterval(sleepTimerInterval);
       if (sleepTimerTimeout) clearTimeout(sleepTimerTimeout);
       if (sleepFadeTimer) clearInterval(sleepFadeTimer);
-      if (fadeInTimer) clearInterval(fadeInTimer);
       if (searchDebounceTimer) clearTimeout(searchDebounceTimer);
     };
   });
@@ -3555,7 +3603,7 @@
         onOpenStats={() => (showStatsModal = true)}
         onSearchInput={handleSearchInput}
         onExecuteSearch={(q) => executeSearch(q)}
-        onClearSearch={() => { searchQuery = ''; suggestions = []; }}
+        onClearSearch={() => { searchQuery = ''; invalidateSearch(); }}
         onNavigateTo={(nav) => navigateTo(nav as any)}
         onOpenYtSync={() => (showYtAccountModal = true)}
         onOpenImport={() => (showImportYtModal = true)}
@@ -3599,6 +3647,12 @@
           <div class="animate-view-enter">
           {#if activeNav === 'home'}
             <ErrorBoundary name="Home">
+            <div class="mb-4 flex gap-2 overflow-x-auto no-scrollbar text-xs font-semibold">
+              <button class="shrink-0 rounded-full bg-white text-black px-4 py-3" onclick={() => usePersonalMix('play')}>Play my mix</button>
+              <button class="shrink-0 rounded-full bg-panel px-4 py-3" onclick={() => usePersonalMix('save')}>Save mix</button>
+              <button class="shrink-0 rounded-full bg-panel px-4 py-3" onclick={() => usePersonalMix('download')}>Smart Download · 5</button>
+              <button class="shrink-0 rounded-full bg-panel px-4 py-3" onclick={() => driving = true}>Car mode</button>
+            </div>
             <HomeView
               currentRegion={appSettings.music_region || 'ID'}
               {greeting}
@@ -3639,6 +3693,9 @@
           <!-- VIEW: EXPLORE (Tab 2 Blueprint: Mood, Charts, New Releases) -->
           {:else if activeNav === 'explore'}
             <ErrorBoundary name="Explore">
+            {#await loadExploreView()}
+              <div role="status" class="p-5 text-sm text-muted-fg">Loading…</div>
+            {:then { default: ExploreView }}
             <ExploreView
               currentRegion={appSettings.music_region || 'ID'}
               {homeFeed}
@@ -3658,6 +3715,7 @@
               onNavigateToArtist={navigateToArtist}
               onTrackMenu={(t, e) => openTrackMenu(t, e)}
             />
+            {/await}
             </ErrorBoundary>
 
           <!-- VIEW: SEARCH -->
@@ -3689,6 +3747,9 @@
           <!-- VIEW: LIBRARY -->
           {:else if activeNav === 'library'}
             <ErrorBoundary name="Library">
+            {#await loadLibraryView()}
+              <div role="status" class="p-5 text-sm text-muted-fg">Loading…</div>
+            {:then { default: LibraryView }}
             <LibraryView
               {librarySubTab}
               {viewingLocalPlaylist}
@@ -3782,11 +3843,15 @@
               onOpenDeviceSync={() => (showDeviceSyncModal = true)}
               onTogglePlay={togglePlay}
             />
+            {/await}
             </ErrorBoundary>
 
           <!-- VIEW: DOWNLOADS & OFFLINE VAULT -->
           {:else if activeNav === 'downloads'}
             <ErrorBoundary name="Downloads">
+            {#await loadDownloadsView()}
+              <div role="status" class="p-5 text-sm text-muted-fg">Loading…</div>
+            {:then { default: DownloadsView }}
             <DownloadsView
               {downloadedTracks}
               {activeDownloads}
@@ -3826,11 +3891,15 @@
                 }
               }}
             />
+            {/await}
             </ErrorBoundary>
 
           <!-- VIEW: ARTIST DETAIL -->
           {:else if activeNav === 'artist'}
             <ErrorBoundary name="Artist">
+            {#await loadArtistDetailView()}
+              <div role="status" class="p-5 text-sm text-muted-fg">Loading…</div>
+            {:then { default: ArtistDetailView }}
             <ArtistDetailView
               {artistDetail}
               {currentTrack}
@@ -3864,11 +3933,15 @@
               onArtistClick={(artist, artistId) => navigateToArtist(artist, artistId)}
               onSelectAlbum={(albId) => navigateTo('collection', albId)}
             />
+            {/await}
             </ErrorBoundary>
 
           <!-- VIEW: COLLECTION (ALBUM / PLAYLIST) DETAIL -->
           {:else if activeNav === 'collection'}
             <ErrorBoundary name="Album / Playlist">
+            {#await loadCollectionDetailView()}
+              <div role="status" class="p-5 text-sm text-muted-fg">Loading…</div>
+            {:then { default: CollectionDetailView }}
             <CollectionDetailView
               {collectionDetail}
               {currentTrack}
@@ -3904,6 +3977,7 @@
               onDownloadAll={(list) => downloadAllBatch(list)}
               onTogglePlay={togglePlay}
             />
+            {/await}
             </ErrorBoundary>
           {/if}
           </div>
@@ -3981,7 +4055,7 @@
         isLiked={currentTrack ? favoriteTracks.some(f => f.id === currentTrack!.id) : false}
         isDownloaded={currentTrack ? downloadedTracks.some(d => d.video_id === currentTrack!.id) : false}
         {isKeyboardOpen}
-        onOpenMobileNowPlaying={() => (showMobileNowPlaying = true)}
+        onOpenMobileNowPlaying={() => { mobilePlayerSubMode = 'artwork'; showMobileNowPlaying = true; }}
         onPrev={handlePrev}
         onNext={handleNext}
         onTogglePlay={togglePlay}
@@ -4106,6 +4180,19 @@
   </div>
 
   <!-- FULLSCREEN / SPLIT PLAYER & SYNCED LYRICS (Ref 2) -->
+  {#if driving}
+    <div class="fixed inset-0 z-[200] bg-black text-white flex flex-col items-center justify-evenly p-6 gap-4" role="dialog" aria-label="Car mode" aria-modal="true">
+      <button class="rounded-full px-6 py-4 bg-white/10" onclick={() => driving = false}>Exit car mode</button>
+      <div class="text-center max-w-full"><h2 class="line-clamp-2 text-3xl font-bold">{currentTrack?.title || 'RMusic'}</h2>
+        <p class="text-xl mt-3 text-white/65 truncate">{currentTrack?.artist || 'Ready'}</p></div>
+      <div class="flex gap-4 items-center">
+        <button class="p-5 bg-white/10 rounded-full" aria-label="Previous" onclick={handlePrev}><Icon name="skip-back" size={32}/></button>
+        <button class="p-6 bg-white text-black rounded-full" aria-label={isPlaying ? 'Pause' : 'Play'} onclick={togglePlay}><Icon name={isPlaying ? 'pause' : 'play'} size={40}/></button>
+        <button class="p-5 bg-white/10 rounded-full" aria-label="Next" onclick={handleNext}><Icon name="skip-forward" size={32}/></button>
+      </div>
+    </div>
+  {/if}
+
   {#if showZenPlayer && currentTrack}
     {#await loadZenPlayerView() then { default: ZenPlayerViewComp }}
       <ZenPlayerViewComp
@@ -4246,6 +4333,7 @@
       queue={tracks}
       {queueIndex}
       {lyrics}
+      {lyricsLoading}
       bind:activeMode={mobilePlayerSubMode}
       onTogglePlay={togglePlay}
       onPrev={handlePrev}
@@ -4514,6 +4602,7 @@
   {#if showConnectedDevicesModal}
     {#await loadConnectedDevicesModal() then { default: ConnectedDevicesModalComp }}
       <ConnectedDevicesModalComp
+        onEqChange={active => isDspActive = active}
         onClose={() => (showConnectedDevicesModal = false)}
         onShowToast={showToast}
         isCloudLoggedIn={isYtLoggedIn}

@@ -55,37 +55,44 @@ export class SmartQueueManager {
     candidates: TrackInfo[],
     existingQueue: TrackInfo[]
   ): TrackInfo[] {
-    const twoHoursAgo = Date.now() - 2 * 60 * 60 * 1000;
-    const recentPlayed = this.sessionHistory.filter(s => s.playedAt >= twoHoursAgo);
-
-    const result: TrackInfo[] = [];
-
-    for (const cand of candidates) {
-      if (!cand || !cand.id) continue;
-
-      // 1. Never queue buried or repeatedly skipped tracks
-      if (tasteProfile.isBuried(cand.id)) continue;
-
-      // 2. Reject 1-hour+ (3600s) full-album mixes or compilations unless requested
-      if (cand.duration_secs && cand.duration_secs > 3600) continue;
-
-      // 3. Reject if already present in upcoming existing queue
-      if (existingQueue.some(q => this.isSameSong(q, cand))) continue;
-
-      // 4. Reject if already in our current filtered results
-      if (result.some(r => this.isSameSong(r, cand))) continue;
-
-      // 5. Reject if played in the last 2 hours in this session
-      const candNormTitle = normalizeTitle(cand.title);
-      const candNormArtist = normalizeArtist(cand.artist).toLowerCase();
-      const playedRecently = recentPlayed.some(p =>
-        p.id === cand.id || (p.normalizedTitle === candNormTitle && sameNormalizedArtist(p.normalizedArtist, candNormArtist))
-      );
-      if (playedRecently) continue;
-
-      result.push(cand);
+    if (!candidates.length) return [];
+    const ids = new Set<string>();
+    const byTitle = new Map<string, Set<string>>();
+    function remember(id: string, title: string, artist: string) {
+      if (id) ids.add(id);
+      if (!title || !artist || artist === 'unknown artist') return;
+      let artists = byTitle.get(title);
+      if (!artists) {
+        artists = new Set();
+        byTitle.set(title, artists);
+      }
+      artists.add(artist);
     }
 
+    // Index once per batch, without retaining a second queue after ranking.
+    for (const item of existingQueue) {
+      remember(item.id, normalizeTitle(item.title), normalizeArtist(item.artist).toLowerCase());
+    }
+    const cutoff = Date.now() - 2 * 60 * 60 * 1000;
+    for (const item of this.sessionHistory) {
+      if (item.playedAt >= cutoff) remember(item.id, item.normalizedTitle, item.normalizedArtist);
+    }
+
+    const result: TrackInfo[] = [];
+    candidate: for (const cand of candidates) {
+      if (!cand?.id || ids.has(cand.id) || typeof cand.title !== 'string' || !cand.title.trim()
+          || typeof cand.artist !== 'string' || cand.duration_secs > 3600 || tasteProfile.isBuried(cand.id)) continue;
+      const title = normalizeTitle(cand.title);
+      const artist = normalizeArtist(cand.artist).toLowerCase();
+      const matches = byTitle.get(title);
+      if (matches) {
+        for (const other of matches) {
+          if (sameNormalizedArtist(other, artist)) continue candidate;
+        }
+      }
+      remember(cand.id, title, artist);
+      result.push(cand);
+    }
     return result;
   }
 
@@ -96,7 +103,8 @@ export class SmartQueueManager {
   public async getNextMultiSeedRadio(
     invokeFn: <T>(cmd: string, args?: any) => Promise<T>,
     currentTrack: TrackInfo,
-    currentQueue: TrackInfo[]
+    currentQueue: TrackInfo[],
+    includeHistory = true
   ): Promise<TrackInfo[]> {
     const seeds: TrackInfo[] = [];
 
@@ -104,7 +112,7 @@ export class SmartQueueManager {
     if (currentTrack) seeds.push(currentTrack);
 
     // Seed 2: Last completed track in session (different from current)
-    for (let i = this.completedTracksSession.length - 1; i >= 0; i--) {
+    for (let i = this.completedTracksSession.length - 1; includeHistory && i >= 0; i--) {
       const prev = this.completedTracksSession[i];
       if (prev.id !== currentTrack.id && !seeds.some(s => s.id === prev.id)) {
         seeds.push(prev);
@@ -125,55 +133,49 @@ export class SmartQueueManager {
     );
 
     const fetchedPool: TrackInfo[] = [];
-    const firstIndex = new Map<string, number>();
+    // Compare positions within each source, independent of response size or order.
+    const bestRank = new Map<string, number>();
     const seedHits = new Map<string, number>();
-    for (const radio of seedResults) {
-      const seenInSeed = new Set<string>();
+    function collect(radio: TrackInfo[]) {
+      const seen = new Set<string>();
       for (const item of radio) {
-        if (!item?.id) continue;
-        if (!firstIndex.has(item.id)) firstIndex.set(item.id, fetchedPool.length);
-        if (!seenInSeed.has(item.id)) {
-          seenInSeed.add(item.id);
-          seedHits.set(item.id, (seedHits.get(item.id) ?? 0) + 1);
+        if (!item?.id || seen.has(item.id) || typeof item.title !== 'string' || !item.title.trim() || typeof item.artist !== 'string') continue;
+        const rank = seen.size;
+        seen.add(item.id);
+        if (!bestRank.has(item.id)) fetchedPool.push(item);
+        bestRank.set(item.id, Math.min(rank, bestRank.get(item.id) ?? Infinity));
+        seedHits.set(item.id, (seedHits.get(item.id) ?? 0) + 1);
+      }
+    }
+    seedResults.forEach(collect);
+    const excluded = [...currentQueue, ...seeds];
+    let cleanList = this.filterAndDeduplicate(fetchedPool, excluded);
+    if (!cleanList.length && currentTrack) {
+      try {
+        const fallback = await invokeFn<TrackInfo[]>('search_tracks', { query: currentTrack.artist || currentTrack.title });
+        if (Array.isArray(fallback)) {
+          fetchedPool.length = 0;
+          bestRank.clear();
+          seedHits.clear();
+          collect(fallback);
+          cleanList = this.filterAndDeduplicate(fetchedPool, excluded);
         }
-        fetchedPool.push(item);
+      } catch {
+        return [];
       }
     }
 
-    // High-resilience fallback: if radio was empty, query artist tracks
-    if (fetchedPool.length === 0 && currentTrack) {
-      try {
-        const searchFallback = await invokeFn<TrackInfo[]>('search_tracks', { query: currentTrack.artist || currentTrack.title });
-        if (Array.isArray(searchFallback)) {
-          for (const t of searchFallback) {
-            if (t?.id && t.id !== currentTrack.id) {
-              if (!firstIndex.has(t.id)) firstIndex.set(t.id, fetchedPool.length);
-              fetchedPool.push(t);
-            }
-          }
-        }
-      } catch {}
-    }
-
-    // Filter, deduplicate, and score
-    let cleanList = this.filterAndDeduplicate(fetchedPool, currentQueue);
-    if (cleanList.length === 0 && fetchedPool.length > 0) {
-      cleanList = fetchedPool.filter(f => !currentQueue.some(q => q.id === f.id));
-    }
-
-    // Blend: first (best) source rank + multi-seed consensus + capped affinity.
-    const blend = (t: TrackInfo): number => {
-      const idx = firstIndex.get(t.id) ?? fetchedPool.length;
-      const rankBonus = fetchedPool.length > 0 ? (1 - idx / fetchedPool.length) * 10 : 0;
-      const consensusBonus = Math.max(0, (seedHits.get(t.id) ?? 1) - 1) * 4;
-      const affinityBonus = Math.min(20, Math.max(-10, tasteProfile.getAffinityScoreForTrack(t))) * 0.5;
-      return rankBonus + consensusBonus + affinityBonus;
-    };
-    cleanList.sort((a, b) => blend(b) - blend(a));
+    const scored = cleanList.map(track => {
+      const rank = bestRank.get(track.id) ?? 0;
+      const consensus = ((seedHits.get(track.id) ?? 1) - 1) * 4;
+      const affinity = Math.min(20, Math.max(-10, tasteProfile.getAffinityScoreForTrack(track)));
+      return { track, score: 10 / (1 + rank / 8) + consensus + affinity * 0.5 };
+    });
+    scored.sort((a, b) => b.score - a.score);
 
     // Spread artists so autoplay never clumps 4-5 songs by the same artist back-to-back.
     const spaced: TrackInfo[] = [];
-    const remaining = [...cleanList];
+    const remaining = scored.map(item => item.track);
     const recentArtists: string[] = currentTrack
       ? [normalizeArtist(currentTrack.artist).toLowerCase()]
       : [];

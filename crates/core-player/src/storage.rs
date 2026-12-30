@@ -461,12 +461,25 @@ impl StorageManager {
         self.schedule_save();
     }
 
+    pub(crate) fn prefetch_enabled(&self) -> bool {
+        self.db.try_read().is_ok_and(|g| g.settings.prefetch_next)
+    }
+
     pub fn get_settings_sync(&self) -> Option<AppSettings> {
         self.db.try_read().ok().map(|g| g.settings.clone())
     }
 
     pub async fn get_settings(&self) -> AppSettings {
         self.db.read().await.settings.clone()
+    }
+
+    pub(crate) async fn update_eq_shelves(&self, bass: f32, mid: f32, treble: f32) {
+        let mut guard = self.db.write().await;
+        guard.settings.eq_bass_db = bass;
+        guard.settings.eq_mid_db = mid;
+        guard.settings.eq_treble_db = treble;
+        drop(guard);
+        self.schedule_save();
     }
 
     pub async fn update_settings(&self, settings: AppSettings) {

@@ -600,11 +600,12 @@ dependencies = [
 
 [[package]]
 name = "core-player"
-version = "0.6.10"
+version = "0.6.11"
 dependencies = [
  "anyhow",
  "bytes",
  "futures-util",
+ "libc",
  "regex",
  "reqwest 0.12.28",
  "rodio",
@@ -615,6 +616,7 @@ dependencies = [
  "sha1",
  "tokio",
  "url",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -4161,7 +4163,7 @@ dependencies = [
 
 [[package]]
 name = "src-tauri"
-version = "0.6.10"
+version = "0.6.11"
 dependencies = [
  "core-player",
  "rfd",

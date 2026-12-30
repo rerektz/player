@@ -199,36 +199,29 @@
   $effect(() => {
     const trackId = currentTrack?.id;
     const lang = effectiveLang;
-    if (!showTranslation || !trackId || !lyricsLines || lyricsLines.length === 0) {
-      isTranslating = false;
-      if (!trackId || !lyricsLines || lyricsLines.length === 0) currentTranslations = [];
-      return;
-    }
+    const lines = lyricsLines;
+    currentTranslations = [];
+    isTranslating = false;
+    if (!showTranslation || !trackId || !lines.length) return;
+    let active = true;
     isTranslating = true;
-    getOrFetchTranslation(trackId, lyricsLines, lang)
-      .then((res) => {
-        if (currentTrack?.id === trackId && effectiveLang === lang) {
-          currentTranslations = res;
-        }
-      })
-      .finally(() => {
-        if (currentTrack?.id === trackId) isTranslating = false;
-      });
+    getOrFetchTranslation(trackId, lines, lang)
+      .then(res => { if (active) currentTranslations = res; })
+      .catch(() => {})
+      .finally(() => { if (active) isTranslating = false; });
+    return () => { active = false; };
   });
 
   $effect(() => {
     const trackId = currentTrack?.id;
-    if (!romanizeOn || !isCjkLyrics || !trackId || lyricsLines.length === 0) {
-      romanLines = [];
-      return;
-    }
-    getOrFetchRomanization(trackId, lyricsLines)
-      .then((res) => {
-        if (currentTrack?.id === trackId) romanLines = res;
-      })
-      .catch(() => {
-        if (currentTrack?.id === trackId) romanLines = [];
-      });
+    const lines = lyricsLines;
+    romanLines = [];
+    if (!romanizeOn || !isCjkLyrics || !trackId || !lines.length) return;
+    let active = true;
+    getOrFetchRomanization(trackId, lines)
+      .then(res => { if (active) romanLines = res; })
+      .catch(() => {});
+    return () => { active = false; };
   });
 
   let dragQueueIdx = $state<number | null>(null);

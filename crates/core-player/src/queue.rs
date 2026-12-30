@@ -99,6 +99,11 @@ impl PlayQueue {
     }
 
     fn position_of(&self, entry_id: u64) -> Option<usize> {
+        // Sequential ids match their slot until shuffle, removal or reorder.
+        let pos = usize::try_from(entry_id.checked_sub(1)?).ok()?;
+        if self.play_order.get(pos) == Some(&entry_id) {
+            return Some(pos);
+        }
         self.play_order.iter().position(|&e| e == entry_id)
     }
 

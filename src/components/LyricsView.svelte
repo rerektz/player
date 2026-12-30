@@ -1,4 +1,5 @@
 <script lang="ts">
+  import TimedLyric from "./TimedLyric.svelte";
   import type { LyricLine } from '../types';
   import { findActiveLyricIndex } from '../lib/lyricsTranslate';
 
@@ -145,7 +146,7 @@
                 ? 'lyric-near text-white'
                 : 'lyric-far text-white'}"
           >
-            <div class="leading-snug">{line.text}</div>
+            <div class="leading-snug"><TimedLyric {line} position={isCurrent ? positionSecs + lyricsOffset : null} /></div>
             {#if showTranslation && translations[idx]}
               <div class="text-xs sm:text-sm font-medium mt-0.5 tracking-normal transition-colors duration-300 {isCurrent ? 'text-white/70' : 'text-white/35'}">
                 {translations[idx]}

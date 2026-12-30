@@ -1061,9 +1061,11 @@ async fn fade_out_and_pause(duration_secs: f32, state: State<'_, AppState>) -> R
 #[tauri::command]
 async fn play_track(
     video_id: String,
+    fade_secs: Option<f32>,
     start_secs: Option<f32>,
     state: State<'_, AppState>,
 ) -> Result<ResolvedStream, String> {
+    state.player.set_crossfade(fade_secs.unwrap_or_default());
     // The player owns the deadline so it can cancel only the timed-out request.
     state.player.play_from(&video_id, start_secs.unwrap_or_default()).await.map_err(|e| e.to_string())
 }
@@ -1493,19 +1495,16 @@ async fn set_equalizer(
     balance: Option<f32>,
     state: State<'_, AppState>,
 ) -> Result<(), String> {
-    state.player.set_equalizer(bass, mid, treble);
-    if let Some(values) = bands {
-        state.player.set_graphic_equalizer(values, preamp.unwrap_or(0.0));
+    let bands: Option<[f32; 10]> = bands.map(|values| values.try_into())
+        .transpose().map_err(|_| "Expected ten EQ bands")?;
+    if [bass, mid, treble].iter().chain(bands.iter().flatten())
+        .chain(preamp.iter()).chain(crossfeed.iter()).chain(balance.iter()).any(|v| !v.is_finite())
+    {
+        return Err("Invalid EQ value".into());
     }
-    if eq_enabled.is_some() || auto_headroom.is_some() || crossfeed.is_some() || balance.is_some() {
-        let cur = state.player.get_dsp_settings();
-        state.player.set_dsp_options(
-            eq_enabled.unwrap_or(cur.eq_enabled),
-            auto_headroom.unwrap_or(cur.auto_headroom),
-            crossfeed.unwrap_or(cur.crossfeed),
-            balance.unwrap_or(cur.balance),
-        );
-    }
+    state.player.apply_equalizer(
+        [bass, mid, treble], bands, preamp, eq_enabled, auto_headroom, crossfeed, balance,
+    ).await;
     Ok(())
 }
 
@@ -1695,10 +1694,14 @@ pub fn run() {
                 let mut last_buffering = false;
                 let mut last_reserve = 0;
                 let mut recovery_triggered_at: Option<std::time::Instant> = None;
+                let mut near_end = false;
+                let mut last_ended = false;
                 loop {
-                    // Sleep adaptively: snappy 100ms ticker when playing, 250ms when paused/buffering
-                    // shortcut: desktop-only heuristic; Android wake-lock detection needs a platform plugin — upgrade when battery drain is reported.
-                    let sleep_ms = if last_playing {
+                    // Narrow the end-of-track detection window without driving UI
+                    // updates at that rate throughout the song.
+                    let sleep_ms = if last_playing && near_end {
+                        16
+                    } else if last_playing {
                         100
                     } else {
                         250
@@ -1737,12 +1740,15 @@ pub fn run() {
                             }
                         }
                         let state_changed = state_update.is_playing != last_playing
-                            || state_update.is_ended
+                            || state_update.is_ended != last_ended
                             || state_update.player_state != last_phase
                             || state_update.is_buffering != last_buffering;
+                        let left = state_update.duration_secs - state_update.position_secs;
+                        near_end = (0.0..=0.35).contains(&left) && state_update.duration_secs > 0.0;
+                        last_ended = state_update.is_ended;
                         let min_delta = 0.08;
                         let pos_changed = (state_update.position_secs - last_pos).abs() >= min_delta;
-                        if state_update.is_playing || state_changed || pos_changed || state_update.reserve_percent != last_reserve {
+                        if (state_update.is_playing && !near_end) || state_changed || pos_changed || state_update.reserve_percent != last_reserve {
                             last_reserve = state_update.reserve_percent;
                             last_pos = state_update.position_secs;
                             last_playing = state_update.is_playing;
@@ -1753,8 +1759,10 @@ pub fn run() {
                             }
                             let _ = handle.emit("player://state-update", state_update);
                         }
-                    } else if last_playing {
+                    } else {
                         last_playing = false;
+                        last_ended = false;
+                        near_end = false;
                     }
                 }
             });

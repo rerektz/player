@@ -44,7 +44,16 @@
   let swipeOffsetX = $state(0);
   let didSwipe = false;
 
+  function resetGesture() {
+    swipeAxis = 'none';
+    swipeOffsetX = 0;
+    touchStartX = touchStartY = 0;
+    didSwipe = false;
+  }
+
   function handleTouchStart(e: TouchEvent) {
+    resetGesture();
+    if (e.touches.length !== 1) return;
     if ((e.target as HTMLElement | null)?.closest('button')) return;
     touchStartX = e.touches[0].clientX;
     touchStartY = e.touches[0].clientY;
@@ -54,6 +63,7 @@
   }
 
   function handleTouchMove(e: TouchEvent) {
+    if (e.touches.length !== 1) { resetGesture(); return; }
     if (!touchStartX && !touchStartY) return;
     const dx = e.touches[0].clientX - touchStartX;
     const dy = e.touches[0].clientY - touchStartY;
@@ -72,6 +82,12 @@
   }
 
   function handleTouchEnd(e: TouchEvent) {
+    if (!e.changedTouches.length) { resetGesture(); return; }
+    if (swipeAxis === 'y' && touchStartY - e.changedTouches[0].clientY >= 48 &&
+        Math.abs(e.changedTouches[0].clientX - touchStartX) < 36) {
+      didSwipe = true;
+      onOpenMobileNowPlaying();
+    }
     if (swipeAxis === 'x') {
       const dx = e.changedTouches[0].clientX - touchStartX;
       if (Math.abs(dx) >= 52) {
@@ -103,7 +119,13 @@
     ontouchstart={handleTouchStart}
     ontouchmove={handleTouchMove}
     ontouchend={handleTouchEnd}
-    ontouchcancel={handleTouchEnd}
+    ontouchcancel={resetGesture}
+    onkeydown={(event) => {
+      if (event.target === event.currentTarget && (event.key === 'Enter' || event.key === ' ')) {
+        event.preventDefault();
+        onOpenMobileNowPlaying();
+      }
+    }}
     class="fixed left-3 right-3 z-30 h-[60px] rounded-2xl bc-glass-dock player-dock px-2.5 pr-3 flex items-center justify-between gap-2.5 select-none overflow-hidden md:hidden cursor-pointer active:scale-[0.99] transition-[transform,opacity] duration-200 ease-[cubic-bezier(0.32,0.72,0,1)] {isKeyboardOpen ? 'translate-y-36 opacity-0 pointer-events-none' : 'translate-y-0 opacity-100'}"
     style="bottom: calc(64px + max(8px, var(--safe-bottom, env(safe-area-inset-bottom, 0px))));"
   >

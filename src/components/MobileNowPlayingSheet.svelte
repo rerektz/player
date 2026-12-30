@@ -1,4 +1,6 @@
 <script lang="ts">
+  import TimedLyric from "./TimedLyric.svelte";
+  import { onDestroy } from 'svelte';
   import PlayerCover from './PlayerCover.svelte';
   import ReserveIcon from "./ReserveIcon.svelte";
   import type { TrackInfo, TrackLyrics, ResolvedStream } from '../types';
@@ -42,6 +44,7 @@
     queue: TrackInfo[];
     queueIndex: number;
     lyrics: TrackLyrics | null;
+    lyricsLoading?: boolean;
     sleepTimerRemainingSecs?: number | null;
     onTogglePlay: () => void;
     onPrev: () => void;
@@ -88,7 +91,8 @@
     radioMode,
     queue,
     queueIndex,
-    lyrics,
+    lyrics: suppliedLyrics,
+    lyricsLoading = false,
     sleepTimerRemainingSecs = null,
     sleepTimerMinutes = null,
     isDspActive = false,
@@ -120,10 +124,15 @@
   let isDraggingScrubber = $state(false);
   let dragSeekValue = $state(0);
   let lyricsContainerEl = $state<HTMLElement | null>(null);
+  let lyrics = $derived(suppliedLyrics?.video_id === currentTrack?.id ? suppliedLyrics : null);
   let audioInfo = $derived(getTrackAudioInfo(currentTrack, currentStream));
 
   let isDraggingSheet = $state(false);
   let isClosing = $state(false);
+  let entering = $state(true);
+  let closeTimer: ReturnType<typeof setTimeout>;
+  let headerDrag = false;
+  let lyricPull = false;
   let touchStartY = 0;
   let touchStartX = 0;
   let currentTranslateY = $state(0);
@@ -134,34 +143,75 @@
     if (isClosing) return;
     isClosing = true;
     isDraggingSheet = false;
-    setTimeout(() => onClose(), 250);
+    closeTimer = setTimeout(() => {
+      activeMode = 'artwork';
+      onClose();
+    }, 250);
   }
 
   function handleHeaderTouchStart(e: TouchEvent) {
+    if (isClosing || e.touches.length !== 1) return;
+    entering = false;
+    headerDrag = true;
     touchStartY = e.touches[0].clientY;
     touchStartX = e.touches[0].clientX;
-    isDraggingSheet = true;
+    currentTranslateY = 0;
   }
 
   function handleTouchMove(e: TouchEvent) {
-    if (!isDraggingSheet || touchStartY <= 0) return;
+    if (!headerDrag || !e.touches.length) return;
     const diffY = e.touches[0].clientY - touchStartY;
     const diffX = Math.abs(e.touches[0].clientX - touchStartX);
-    if (diffY > 0 && diffY > diffX * 0.7) {
+    if (diffY > 6 && diffY > diffX) {
+      isDraggingSheet = true;
       currentTranslateY = diffY;
-    } else if (diffY <= 0) {
+    } else {
       currentTranslateY = 0;
     }
   }
 
-  function handleTouchEnd() {
-    if (!isDraggingSheet) return;
+  // Reserve downward pulls at the top for collapse. Leave ordinary scrolling native.
+  $effect(() => {
+    const list = lyricsContainerEl;
+    if (!list) return;
+    const interceptPull = (event: TouchEvent) => {
+      if (!lyricPull || !event.cancelable || event.touches.length !== 1) return;
+      const touch = event.touches[0];
+      const dy = touch.clientY - touchStartY;
+      if (dy < -4 || list.scrollTop > 1) {
+        cancelDrag();
+        return;
+      }
+      if (dy > Math.abs(touch.clientX - touchStartX)) event.preventDefault();
+    };
+    list.addEventListener('touchmove', interceptPull, { passive: false });
+    return () => {
+      list.removeEventListener('touchmove', interceptPull);
+      cancelDrag();
+    };
+  });
+
+  function cancelDrag() {
+    headerDrag = false;
+    lyricPull = false;
     isDraggingSheet = false;
-    if (currentTranslateY > 90) {
-      requestClose();
-    }
     currentTranslateY = 0;
-    touchStartY = 0;
+    artDragX = 0;
+    dragAxis = 'none';
+  }
+
+  function handleTouchEnd(event: TouchEvent) {
+    if (!headerDrag) return;
+    const end = event.changedTouches[0];
+    const dy = end ? end.clientY - touchStartY : currentTranslateY;
+    const dx = end ? Math.abs(end.clientX - touchStartX) : 0;
+    const minimize = dy >= 64 && dy > dx * 1.25;
+    const fromLyrics = lyricPull;
+    cancelDrag();
+    if (minimize) {
+      if (fromLyrics) activeMode = 'artwork';
+      else requestClose();
+    }
   }
 
   let artStartX = 0;
@@ -188,6 +238,7 @@
   }
 
   function handleArtTouchStart(e: TouchEvent) {
+    entering = false;
     artStartX = e.touches[0].clientX;
     artStartY = e.touches[0].clientY;
     dragAxis = 'none';
@@ -276,6 +327,11 @@
   let userScrollingLyrics = $state(false);
   let lastScrolledLyricIndex = -1;
   let userScrollTimeout: any = null;
+  onDestroy(() => {
+    clearTimeout(closeTimer);
+    clearTimeout(userScrollTimeout);
+    clearTimeout(likeFlashTimer);
+  });
 
   let isCjkLyrics = $derived(
     hasCjkOrKana(lyrics?.lines || (lyrics?.plain_lyrics ? lyrics.plain_lyrics.split('\n') : []))
@@ -314,57 +370,29 @@
   $effect(() => {
     const trackId = currentTrack?.id;
     const lang = effectiveLang;
-    if (!showTranslation || !trackId) {
-      isTranslating = false;
-      return;
-    }
-    if (lyrics?.lines && lyrics.lines.length > 0) {
-      isTranslating = true;
-      getOrFetchTranslation(trackId, lyrics.lines, lang)
-        .then((res) => {
-          if (currentTrack?.id === trackId && effectiveLang === lang) {
-            mobileTranslations = res;
-          }
-        })
-        .finally(() => {
-          if (currentTrack?.id === trackId) isTranslating = false;
-        });
-    } else if (lyrics?.plain_lyrics) {
-      const plainLines = lyrics.plain_lyrics.split('\n');
-      isTranslating = true;
-      getOrFetchTranslation(trackId, plainLines, lang)
-        .then((res) => {
-          if (currentTrack?.id === trackId && effectiveLang === lang) {
-            mobileTranslations = res;
-          }
-        })
-        .finally(() => {
-          if (currentTrack?.id === trackId) isTranslating = false;
-        });
-    } else {
-      isTranslating = false;
-      mobileTranslations = [];
-    }
+    const lines = lyrics?.lines?.length ? lyrics.lines : lyrics?.plain_lyrics?.split('\n') ?? [];
+    mobileTranslations = [];
+    isTranslating = false;
+    if (!showTranslation || !trackId || !lines.length) return;
+    let active = true;
+    isTranslating = true;
+    getOrFetchTranslation(trackId, lines, lang)
+      .then(res => { if (active) mobileTranslations = res; })
+      .catch(() => {})
+      .finally(() => { if (active) isTranslating = false; });
+    return () => { active = false; };
   });
 
   $effect(() => {
     const trackId = currentTrack?.id;
-    const lines = lyrics?.lines && lyrics.lines.length > 0
-      ? lyrics.lines
-      : lyrics?.plain_lyrics
-        ? lyrics.plain_lyrics.split('\n')
-        : [];
-    if (!romanizeOn || !isCjkLyrics || !trackId || lines.length === 0) {
-      romanLines = [];
-      return;
-    }
+    const lines = lyrics?.lines?.length ? lyrics.lines : lyrics?.plain_lyrics?.split('\n') ?? [];
+    romanLines = [];
+    if (!romanizeOn || !isCjkLyrics || !trackId || !lines.length) return;
+    let active = true;
     getOrFetchRomanization(trackId, lines)
-      .then((res) => {
-        if (currentTrack?.id === trackId) romanLines = res;
-      })
-      .catch(() => {
-        if (currentTrack?.id === trackId) romanLines = [];
-      });
+      .then(res => { if (active) romanLines = res; })
+      .catch(() => {});
+    return () => { active = false; };
   });
 
   function onLyricsUserScroll() {
@@ -391,6 +419,16 @@
   let activeLyricIndex = $derived(findActiveLyricIndex(lyrics?.lines || [], lyricPos, lyricsOffset));
 
   $effect(() => {
+    void currentTrack?.id;
+    void lyrics;
+    void activeMode;
+    lastScrolledLyricIndex = -1;
+    userScrollingLyrics = false;
+    clearTimeout(userScrollTimeout);
+    if (lyricsContainerEl) lyricsContainerEl.scrollTop = 0;
+  });
+
+  $effect(() => {
     // Guard per-index: only scroll when the active line actually changes.
     const idx = activeLyricIndex;
     if (activeMode === 'lyrics' && lyricsContainerEl && idx >= 0 && !userScrollingLyrics && idx !== lastScrolledLyricIndex) {
@@ -398,12 +436,6 @@
       const buttons = lyricsContainerEl.querySelectorAll('button');
       buttons[idx]?.scrollIntoView({ behavior: 'auto', block: 'center' });
     }
-  });
-
-  // Reset scroll guard when the track changes (new lyric set).
-  $effect(() => {
-    void lyrics;
-    lastScrolledLyricIndex = -1;
   });
 
   let displayProgress = $derived(
@@ -434,20 +466,23 @@
 
 <!-- svelte-ignore a11y_no_static_element_interactions -->
 <div
-  class="fixed inset-0 z-50 flex flex-col theme-surface text-white select-none overflow-hidden {isClosing ? 'opacity-0 pointer-events-none transition-[transform,opacity,border-radius] duration-[260ms] ease-[cubic-bezier(0.32,0.72,0,1)]' : isDraggingSheet ? '' : 'animate-sheet-expand transition-[transform,opacity,border-radius] duration-[260ms] ease-[cubic-bezier(0.32,0.72,0,1)]'}"
+  class:animate-sheet-expand={entering && !isClosing && !isDraggingSheet}
+  class="fixed inset-0 z-50 flex flex-col theme-surface text-white select-none overflow-hidden {isClosing ? 'opacity-0 pointer-events-none transition-[transform,opacity,border-radius] duration-[260ms] ease-[cubic-bezier(0.32,0.72,0,1)]' : isDraggingSheet ? '' : 'transition-[transform,opacity,border-radius] duration-[260ms] ease-[cubic-bezier(0.32,0.72,0,1)]'}"
   style="transform-origin: 50% calc(100% - 92px); transform: {isClosing ? 'translateY(calc(100% - 148px)) scale(0.92)' : `translateY(${Math.max(0, currentTranslateY)}px) scale(${1 - Math.min(0.08, currentTranslateY / 1800)})`}; border-radius: {isClosing ? '20px' : `${currentTranslateY > 0 ? Math.min(28, currentTranslateY * 0.22) : 0}px`}; padding-top: {activeMode === 'artwork' ? '0px' : 'calc(var(--safe-top, 0px) + 0.5rem)'}; padding-bottom: calc(var(--safe-bottom, 0px) + 0.75rem);"
   ontouchmove={handleTouchMove}
   ontouchend={handleTouchEnd}
-  ontouchcancel={handleTouchEnd}
+  ontouchcancel={cancelDrag}
 >
   {#if activeMode !== 'artwork'}
     <!-- TOP DRAG HANDLE BAR (Lyrics & Queue) -->
-    <div
-      class="w-full pt-1.5 pb-1 flex justify-center items-center touch-none shrink-0"
+    <button type="button" aria-label="Kembali ke sampul"
+      class="w-full h-8 flex justify-center items-center touch-none shrink-0"
+      style="touch-action: none"
+      onclick={() => activeMode = 'artwork'}
       ontouchstart={handleHeaderTouchStart}
     >
       <div class="w-10 h-1 rounded-full bg-white/40"></div>
-    </div>
+    </button>
 
     {#if activeMode === 'queue'}
       <!-- BIT-CHORD COMPACT QUEUE TOP TRACK HEADER -->
@@ -493,8 +528,8 @@
         <button
           type="button"
           onclick={requestClose}
-          class="h-9 w-9 rounded-full flex items-center justify-center text-white/85 active:bg-white/10 transition-colors shrink-0"
-          title="Close"
+          class="h-11 w-11 rounded-full flex items-center justify-center text-white/85 active:bg-white/10 transition-colors shrink-0"
+          title="Kecilkan pemutar" aria-label="Kecilkan pemutar"
         >
           <Icon name="chevron-down" size={20} />
         </button>
@@ -562,7 +597,7 @@
     {:else if activeMode === 'lyrics'}
       <div class="flex items-center justify-between px-2 pt-0.5 pb-2.5 border-b border-white/10 shrink-0">
         <span class="text-[11px] font-semibold text-white/55 uppercase tracking-wider">
-          Lyrics
+          Lirik
         </span>
         <div class="flex items-center gap-1.5">
           {#if isCjkLyrics}
@@ -614,9 +649,16 @@
       <div class="relative flex-1 min-h-0 flex flex-col">
         <div
           bind:this={lyricsContainerEl}
-          onscroll={onLyricsUserScroll}
+          onwheel={onLyricsUserScroll}
+          ontouchstart={(event) => {
+            onLyricsUserScroll();
+            if (event.currentTarget.scrollTop <= 1 && event.touches.length === 1) {
+              handleHeaderTouchStart(event);
+              lyricPull = true;
+            }
+          }}
           style="mask-image: linear-gradient(to bottom, transparent 0%, black 8%, black 88%, transparent 100%); -webkit-mask-image: linear-gradient(to bottom, transparent 0%, black 8%, black 88%, transparent 100%);"
-          class="flex-1 overflow-y-auto no-scrollbar py-10 space-y-5 text-left min-h-0 px-2"
+          class="flex-1 overflow-y-auto overscroll-contain no-scrollbar py-10 space-y-5 text-left min-h-0 px-2"
         >
           {#if lyrics?.lines && lyrics.lines.length > 0}
             {#each lyrics.lines as line, i}
@@ -627,7 +669,7 @@
                 onclick={() => onSeek(line.start_secs ?? line.start_time ?? 0)}
                 class="w-full text-left font-black transition-[color,opacity] duration-150 block py-1.5 {isCurrent ? 'text-2xl sm:text-3xl text-white opacity-100' : distance === 1 ? 'text-xl sm:text-2xl text-white/60 hover:opacity-80' : 'text-lg sm:text-xl text-white/45 hover:opacity-60'}"
               >
-                <div class="leading-snug">{line.text}</div>
+                <div class="leading-snug"><TimedLyric {line} position={i === activeLyricIndex ? lyricPos + lyricsOffset : null} /></div>
                 {#if showTranslation && mobileTranslations[i] && mobileTranslations[i].trim().toLowerCase() !== line.text.trim().toLowerCase()}
                   <div class="text-xs sm:text-sm font-medium mt-0.5 transition-colors duration-200 {isCurrent ? 'text-white/75' : distance === 1 ? 'text-white/50' : 'text-white/35'}">
                     {mobileTranslations[i]}
@@ -657,7 +699,7 @@
           {:else}
             <div class="flex flex-col items-center justify-center h-full text-white/40 gap-3">
               <Icon name="lyrics" size={40} class="text-white/30" />
-              <span class="text-sm font-medium">Lyrics not available for this song</span>
+              <span class="text-sm font-medium">{lyricsLoading ? 'Memuat lirik…' : 'Lirik belum tersedia'}</span>
             </div>
           {/if}
         </div>
@@ -853,10 +895,10 @@
             type="button"
             onclick={() => (activeMode = 'artwork')}
             class="px-2.5 py-1 rounded-full bg-white/[0.14] hover:bg-white/[0.22] text-[11px] font-semibold text-white active:scale-95 transition-[background-color,color,transform,opacity,width,height] flex items-center gap-1"
-            title="Back to Artwork"
+            title="Kembali ke sampul"
           >
             <Icon name="disc" size={15} />
-            <span>Cover</span>
+            <span>Sampul</span>
           </button>
         </div>
       </div>

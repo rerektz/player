@@ -2,9 +2,18 @@ import { invoke } from '@tauri-apps/api/core';
 import type { TrackInfo, TrackLyrics, ResolvedStream } from '../types';
 import { humanizeError, withRetry } from './errors';
 
-export function openTrack(videoId: string, signal: AbortSignal, onRetry: () => void, startSecs = 0) {
+// Keep intros and short clips intact. Use the user's duration as a ceiling.
+export function transitionSeconds(max: number, current?: TrackInfo | null, next?: TrackInfo | null) {
+  if (!Number.isFinite(max) || max <= 0 || !current || !next || current.id === next.id) return 0;
+  if (current.album_id && current.album_id === next.album_id) return 0;
+  const length = Math.min(current.duration_secs || 180, next.duration_secs || 180);
+  if (length < 30) return 0;
+  return Math.min(15, max, Math.floor(length / 20));
+}
+
+export function openTrack(videoId: string, signal: AbortSignal, onRetry: () => void, startSecs = 0, fadeSecs = 0) {
   return withRetry<ResolvedStream>(
-    () => invoke<ResolvedStream>('play_track', { videoId, startSecs }),
+    () => invoke<ResolvedStream>('play_track', { videoId, startSecs, fadeSecs }),
     {
       attempts: 2,
       baseDelayMs: 350,

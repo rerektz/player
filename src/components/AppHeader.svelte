@@ -155,7 +155,7 @@
             bind:value={searchQuery}
             oninput={onSearchInput}
             onkeydown={(e) => e.key === 'Enter' && onExecuteSearch()}
-            placeholder="Search songs, artists, or albums..."
+            placeholder="Songs, artists, albums or recent lyrics"
             class="w-full h-10 rounded-full bg-white/[0.07] ring-1 ring-inset ring-white/[0.1] pl-10 pr-9 text-sm text-white placeholder-muted-fg outline-none focus:ring-white/25"
           />
           <Icon name="search" size={16} class="absolute left-3.5 top-1/2 -translate-y-1/2 text-muted-fg pointer-events-none" />
@@ -275,7 +275,7 @@
         onclick={(e) => e.stopPropagation()}
         onfocus={() => { if (activeNav !== 'search') onNavigateTo('search'); }}
         onkeydown={(e) => e.key === 'Enter' && onExecuteSearch()}
-        placeholder="Search artists, songs, albums..."
+        placeholder="Songs, artists or recent lyrics"
         class="w-full bg-transparent text-[13px] text-white placeholder-muted-fg outline-none font-normal"
       />
       {#if !searchQuery}

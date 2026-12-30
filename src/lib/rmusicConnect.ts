@@ -267,9 +267,13 @@ export function connectRealtime(
     activeHandlers?.onCommand(cmd);
   });
 
+  const lastState = new Map<string, number>();
   ch.on('broadcast', { event: 'state' }, ({ payload }) => {
     const st = payload as RemotePlaybackState | undefined;
     if (!st || !st.deviceId || st.deviceId === me.deviceId) return;
+    if (!Number.isFinite(st.sentAt) || !Number.isFinite(st.positionSecs) ||
+        st.sentAt <= (lastState.get(st.deviceId) ?? 0)) return;
+    lastState.set(st.deviceId, st.sentAt);
     const prev = broadcastPeers.get(st.deviceId);
     if (prev) {
       broadcastPeers.set(st.deviceId, {

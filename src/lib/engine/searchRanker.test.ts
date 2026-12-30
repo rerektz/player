@@ -82,3 +82,27 @@ describe('search relevance ranking', () => {
     expect(r.artists[0].id).toBe('ar2');
   });
 });
+
+it('does not penalize Oliver or Discovery as live or cover versions', () => {
+  const rows = [
+    track({ id: 'studio', title: 'Discovery', artist: 'Oliver' }),
+    track({ id: 'other', title: 'Discovery', artist: 'Other' }),
+    track({ id: 'studio', title: 'Discovery', artist: 'Oliver' })
+  ];
+  expect(ids(ranker.reRankSearchResults(result(rows), 'discovery'))).toEqual(['studio', 'other']);
+});
+
+it('understands explicitly requested live and acoustic versions', () => {
+  const rows = result([
+    track({ id: 'studio', title: 'Yellow', artist: 'Oliver' }),
+    track({ id: 'live', title: 'Yellow (Live)' }),
+    track({ id: 'acoustic', title: 'Yellow - Acoustic' })
+  ]);
+  expect(ids(ranker.reRankSearchResults(rows, 'yellow live'))[0]).toBe('live');
+  expect(ids(ranker.reRankSearchResults(rows, 'yellow akustik'))[0]).toBe('acoustic');
+});
+
+it.each(['coldpaly', 'coldlay', 'coldxplay', 'coldplzy'])('matches the typo %s', query => {
+  const rows = result([track({ id: 'other' }), track({ id: 'right', artist: 'Coldplay' })]);
+  expect(ids(ranker.reRankSearchResults(rows, query))[0]).toBe('right');
+});

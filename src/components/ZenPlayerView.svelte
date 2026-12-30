@@ -1,4 +1,5 @@
 <script lang="ts">
+  import TimedLyric from "./TimedLyric.svelte";
   import PlayerCover from './PlayerCover.svelte';
   import ReserveIcon from "./ReserveIcon.svelte";
   import { onMount, onDestroy } from 'svelte';
@@ -135,57 +136,29 @@
   $effect(() => {
     const trackId = currentTrack?.id;
     const lang = effectiveLang;
-    if (!showTranslation || !trackId) {
-      isTranslating = false;
-      return;
-    }
-    if (lyrics?.lines && lyrics.lines.length > 0) {
-      isTranslating = true;
-      getOrFetchTranslation(trackId, lyrics.lines, lang)
-        .then((res) => {
-          if (currentTrack?.id === trackId && effectiveLang === lang) {
-            zenTranslations = res;
-          }
-        })
-        .finally(() => {
-          if (currentTrack?.id === trackId) isTranslating = false;
-        });
-    } else if (lyrics?.plain_lyrics) {
-      const plainLines = lyrics.plain_lyrics.split('\n');
-      isTranslating = true;
-      getOrFetchTranslation(trackId, plainLines, lang)
-        .then((res) => {
-          if (currentTrack?.id === trackId && effectiveLang === lang) {
-            zenTranslations = res;
-          }
-        })
-        .finally(() => {
-          if (currentTrack?.id === trackId) isTranslating = false;
-        });
-    } else {
-      isTranslating = false;
-      zenTranslations = [];
-    }
+    const lines = lyrics?.lines?.length ? lyrics.lines : lyrics?.plain_lyrics?.split('\n') ?? [];
+    zenTranslations = [];
+    isTranslating = false;
+    if (!showTranslation || !trackId || !lines.length) return;
+    let active = true;
+    isTranslating = true;
+    getOrFetchTranslation(trackId, lines, lang)
+      .then(res => { if (active) zenTranslations = res; })
+      .catch(() => {})
+      .finally(() => { if (active) isTranslating = false; });
+    return () => { active = false; };
   });
 
   $effect(() => {
     const trackId = currentTrack?.id;
-    const lines = lyrics?.lines && lyrics.lines.length > 0
-      ? lyrics.lines
-      : lyrics?.plain_lyrics
-        ? lyrics.plain_lyrics.split('\n')
-        : [];
-    if (!romanizeOn || !isCjkLyrics || !trackId || lines.length === 0) {
-      romanLines = [];
-      return;
-    }
+    const lines = lyrics?.lines?.length ? lyrics.lines : lyrics?.plain_lyrics?.split('\n') ?? [];
+    romanLines = [];
+    if (!romanizeOn || !isCjkLyrics || !trackId || !lines.length) return;
+    let active = true;
     getOrFetchRomanization(trackId, lines)
-      .then((res) => {
-        if (currentTrack?.id === trackId) romanLines = res;
-      })
-      .catch(() => {
-        if (currentTrack?.id === trackId) romanLines = [];
-      });
+      .then(res => { if (active) romanLines = res; })
+      .catch(() => {});
+    return () => { active = false; };
   });
 
   type ZenScale = 'compact' | 'normal' | 'large';
@@ -593,7 +566,7 @@
                           : 'text-white/30 text-lg sm:text-xl xl:text-2xl font-semibold hover:text-white/65'
               }"
             >
-              <div>{line.text}</div>
+              <div><TimedLyric {line} position={idx === activeLyricIndex ? lyricPos + lyricsOffset : null} /></div>
               {#if showTranslation && zenTranslations[idx] && zenTranslations[idx].trim().toLowerCase() !== line.text.trim().toLowerCase()}
                 <div class="mt-1 text-sm sm:text-base font-medium leading-snug {isActive ? 'text-white/75' : 'text-white/45'}">
                   {zenTranslations[idx]}

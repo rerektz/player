@@ -1,5 +1,7 @@
 <script lang="ts">
+  import { editions, matchEdition } from '../lib/discovery';
   import Icon from '../components/Icon.svelte';
+  import CoverArt from '../components/CoverArt.svelte';
   import TrackRow from '../components/TrackRow.svelte';
   import type { TrackInfo, SearchAllResult, DownloadedTrackInfo } from '../types';
 
@@ -37,7 +39,7 @@
   let {
     searchFilter,
     isSearching,
-    searchResult,
+    searchResult: source,
     recentSearches,
     browseCategories,
     currentTrack,
@@ -56,6 +58,10 @@
     onToggleLike
   }: Props = $props();
 
+  let edition = $state('');
+  let searchResult = $derived(edition ? { ...source, tracks: source.tracks.filter(t => matchEdition(t.title, edition)) } : source);
+  $effect(() => { if (!source.tracks.length) edition = ''; });
+
   const POPULAR_GENRES = [
     { title: 'Pop', accent: 'bg-rose-500/85', query: 'Pop hits' },
     { title: 'Rock', accent: 'bg-red-500/85', query: 'Rock hits' },
@@ -68,7 +74,7 @@
 
 <div class="space-y-4 md:space-y-6">
   <!-- BitChord Unified Dark Segmented Pill Track -->
-  {#if isSearching || searchResult.tracks.length > 0 || searchResult.albums.length > 0 || searchResult.artists.length > 0 || searchResult.playlists.length > 0}
+  {#if isSearching || source.tracks.length > 0 || searchResult.albums.length > 0 || searchResult.artists.length > 0 || searchResult.playlists.length > 0}
     <div class="inline-flex max-w-full items-center overflow-x-auto no-scrollbar flex-nowrap rounded-full bg-panel p-1 ring-1 ring-white/[0.06]">
       {#each (['all', 'songs', 'albums', 'artists', 'playlists'] as const) as f}
         <button
@@ -83,7 +89,20 @@
     </div>
   {/if}
 
-  {#if isSearching}
+  {#if source.tracks.length && (searchFilter === 'all' || searchFilter === 'songs')}
+    <div class="flex gap-2 overflow-x-auto no-scrollbar items-center" aria-label="Song versions">
+      {#each editions as v}
+        {#if source.tracks.some(t => matchEdition(t.title,v))}
+          <button type="button" aria-pressed={edition === v} onclick={() => edition = edition === v ? '' : v}
+            class="rounded-full shrink-0 px-3 py-2 text-xs border {edition === v ? 'bg-white text-black' : 'border-white/10 text-muted-fg'}">{v}</button>
+        {/if}
+      {/each}
+    </div>
+  {/if}
+  {#if isSearching && source.tracks.length}
+    <p role="status" class="text-xs text-muted-fg">Local matches · Searching the catalog…</p>
+  {/if}
+  {#if isSearching && !source.tracks.length}
     <div class="space-y-6 py-2" role="status" aria-live="polite" aria-label="Searching catalog">
       <div class="h-3 w-28 rounded bg-panel animate-pulse"></div>
       <div class="flex items-center gap-4 p-4 rounded-2xl bg-panel animate-pulse">
@@ -172,7 +191,7 @@
             <!-- Top Result Card -->
             <div class="@[760px]:col-span-5 flex flex-col">
               <h3 class="text-xs font-bold uppercase tracking-wider text-muted-fg mb-2.5">Top Result</h3>
-              {#if searchResult.artists.length > 0}
+              {#if !edition && searchResult.artists.length > 0}
                 {@const topArtist = searchResult.artists[0]}
                 <div
                   role="button"
@@ -218,14 +237,12 @@
                   tabindex="0"
                   onclick={() => onPlaySingle(searchResult.tracks[0], searchResult.tracks)}
                   onkeydown={(e) => e.key === 'Enter' && onPlaySingle(searchResult.tracks[0], searchResult.tracks)}
-                  class="group relative flex-1 bg-white/[0.045] hover:bg-white/[0.08] ring-1 ring-inset ring-white/[0.07] p-5 rounded-2xl transition-[background-color,color,transform,opacity,width,height] duration-200 cursor-pointer flex flex-col justify-between "
+                  class="group relative flex-1 bg-white/[0.045] hover:bg-white/[0.08] ring-1 ring-inset ring-white/[0.07] p-5 rounded-2xl transition-[background-color,color,transform,opacity,width,height] duration-200 cursor-pointer flex items-center sm:items-stretch sm:flex-col justify-between gap-3"
                 >
-                  <div class="flex items-center sm:block gap-4">
-                    <img
-                      src={searchResult.tracks[0].thumbnail_url}
-                      alt=""
-                      class="h-16 w-16 sm:h-28 sm:w-28 rounded-xl sm:rounded-2xl object-cover ring-1 ring-inset ring-white/[0.08] bg-neutral-900 shrink-0"
-                    />
+                  <div class="flex min-w-0 items-center sm:block gap-3">
+                    <div class="h-14 w-14 sm:h-28 sm:w-28 shrink-0 overflow-hidden rounded-xl">
+                      <CoverArt src={searchResult.tracks[0].thumbnail_url} class="h-full w-full" />
+                    </div>
                     <div class="min-w-0 flex-1 sm:mt-4">
                       <h4 class="text-base sm:text-2xl font-bold text-white tracking-tight truncate sm:line-clamp-2">
                         {searchResult.tracks[0].title}
@@ -234,7 +251,7 @@
                         <span class="text-xs sm:text-sm text-muted-fg truncate font-medium">
                           {searchResult.tracks[0].artist}
                         </span>
-                        <span class="rounded-full bg-white/10 px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wider text-white/75 shrink-0">
+                        <span class="hidden sm:inline rounded-full bg-white/10 px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wider text-white/75 shrink-0">
                           Song
                         </span>
                       </div>
@@ -244,7 +261,7 @@
                   <button
                     type="button"
                     onclick={(e) => { e.stopPropagation(); onPlaySingle(searchResult.tracks[0], searchResult.tracks); }}
-                    class="mt-3 sm:mt-0 sm:absolute sm:bottom-5 sm:right-5 flex h-11 w-11 sm:h-12 sm:w-12 items-center justify-center rounded-full bg-white text-black hover:bg-white/85 hover:scale-105 active:scale-95 transition-[background-color,color,transform,opacity,width,height] self-end"
+                    class="shrink-0 sm:absolute sm:bottom-5 sm:right-5 flex h-11 w-11 sm:h-12 sm:w-12 items-center justify-center rounded-full bg-white text-black hover:bg-white/85 hover:scale-105 active:scale-95 transition-[background-color,color,transform,opacity,width,height] self-end"
                     aria-label="Play"
                   >
                     {#if currentTrack?.id === searchResult.tracks[0].id && isPlaying}

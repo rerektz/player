@@ -243,7 +243,7 @@ export const library = {
     saveLibrary(data);
     return saved;
   },
-  createPlaylist(name: string, yt_playlist_id?: string): LocalPlaylist {
+  createPlaylist(name: string, yt_playlist_id?: string, initial: TrackInfo[] = []): LocalPlaylist {
     const data = loadLibrary();
     if (!Array.isArray(data.playlists)) {
       data.playlists = [];
@@ -257,7 +257,7 @@ export const library = {
       id,
       name: cleanName,
       created_at: Date.now(),
-      tracks: [],
+      tracks: [...initial],
       yt_playlist_id
     };
     data.playlists.push(newPl);

@@ -7,7 +7,7 @@ fn default_true() -> bool {
     true
 }
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct DspSettings {
     #[serde(default)]
     pub eq_bands: [f32; 10],
@@ -193,6 +193,7 @@ pub struct DspFilterSource<I> {
     treble_states: Vec<BiquadState>,
     graphic_coeffs: [BiquadCoeffs; 10],
     graphic_headroom: f64,
+    gains: EqGains,
     graphic_states: Vec<Vec<BiquadState>>,
     cf_lp_l: f64,
     cf_lp_r: f64,
@@ -213,6 +214,33 @@ pub struct DspFilterSource<I> {
     is_fading_out: bool,
     fade_out_complete: bool,
     current_fade_factor: f32,
+}
+
+struct EqGains {
+    shelves: bool,
+    graphic: bool,
+    input: f64,
+    preamp: f64,
+}
+
+impl EqGains {
+    fn new(s: &DspSettings, graphic_headroom: f64) -> Self {
+        let levels = [s.bass_db, s.mid_db, s.treble_db];
+        let shelves = s.eq_enabled && levels.iter().any(|v| v.abs() > 0.05);
+        let graphic = s.eq_enabled && s.eq_bands.iter().any(|v| v.abs() > 0.05);
+        let mut input = 1.0;
+        if s.auto_headroom {
+            if graphic { input = graphic_headroom; }
+            let peak = levels.into_iter().fold(0.0f32, f32::max);
+            if shelves && peak > 0.05 {
+                input *= 10.0f64.powf(-((peak as f64) * 0.5).min(6.0) / 20.0);
+            }
+        }
+        let preamp = if s.eq_enabled && s.preamp_db.abs() >= 0.05 {
+            10.0f64.powf(s.preamp_db.clamp(-12.0, 12.0) as f64 / 20.0)
+        } else { 1.0 };
+        Self { shelves, graphic, input, preamp }
+    }
 }
 
 fn eq_coeffs_for(s: &DspSettings, sr: f64) -> (BiquadCoeffs, BiquadCoeffs, BiquadCoeffs) {
@@ -401,6 +429,7 @@ where
             treble_states: vec![BiquadState::default(); ch],
             graphic_coeffs,
             graphic_headroom,
+            gains: EqGains::new(&s, graphic_headroom),
             graphic_states: (0..10).map(|_| vec![BiquadState::default(); ch]).collect(),
             cf_lp_l: 0.0,
             cf_lp_r: 0.0,
@@ -477,43 +506,31 @@ where
         sample *= self.current_fade_factor;
 
         self.sample_counter += 1;
-        if self.sample_counter >= 128 {
+        if ch == 0 && self.sample_counter >= 128 {
             self.sample_counter = 0;
-            if let Ok(latest) = self.dsp_settings.try_lock() {
-                if (latest.bass_db - self.current_settings.bass_db).abs() > 0.05
-                    || (latest.mid_db - self.current_settings.mid_db).abs() > 0.05
-                    || (latest.treble_db - self.current_settings.treble_db).abs() > 0.05
-                    || latest.eq_bands != self.current_settings.eq_bands
-                    || (latest.preamp_db - self.current_settings.preamp_db).abs() > 0.05
-                    || latest.normalize != self.current_settings.normalize
-                    || (latest.crossfade_seconds - self.current_settings.crossfade_seconds).abs() > 0.05
-                    || latest.eq_enabled != self.current_settings.eq_enabled
-                    || latest.auto_headroom != self.current_settings.auto_headroom
-                    || (latest.crossfeed - self.current_settings.crossfeed).abs() > 0.005
-                    || (latest.balance - self.current_settings.balance).abs() > 0.005
+            // Snapshot once per frame boundary and release the lock before fitting filters.
+            let snapshot = self.dsp_settings.try_lock().ok().map(|s| *s);
+            if let Some(latest) = snapshot.filter(|s| *s != self.current_settings) {
+                let prev = self.current_settings;
+                let sr = self.sample_rate.max(1.0) as f64;
+                if (prev.bass_db, prev.mid_db, prev.treble_db)
+                    != (latest.bass_db, latest.mid_db, latest.treble_db)
                 {
-                    let sr64 = self.sample_rate.max(1.0) as f64;
-                    self.current_settings = *latest;
-                    let (b, m, t) = eq_coeffs_for(&self.current_settings, sr64);
-                    self.bass_coeffs = b;
-                    self.mid_coeffs = m;
-                    self.treble_coeffs = t;
-                    let (gc, gh) = graphic_coeffs_and_headroom(&self.current_settings, sr64);
-                    self.graphic_coeffs = gc;
-                    self.graphic_headroom = gh;
-                    let xfade = self.current_settings.crossfade_seconds;
-                    let fade_out_secs = if xfade >= 0.05 { xfade } else { 0.04 };
-                    self.fade_out_total_frames = (self.sample_rate * fade_out_secs).round() as usize;
+                    (self.bass_coeffs, self.mid_coeffs, self.treble_coeffs) = eq_coeffs_for(&latest, sr);
                 }
+                if prev.eq_bands != latest.eq_bands {
+                    (self.graphic_coeffs, self.graphic_headroom) = graphic_coeffs_and_headroom(&latest, sr);
+                }
+                self.gains = EqGains::new(&latest, self.graphic_headroom);
+                self.current_settings = latest;
+                let xfade = latest.crossfade_seconds;
+                let fade_out_secs = if xfade >= 0.05 { xfade } else { 0.04 };
+                self.fade_out_total_frames = (self.sample_rate * fade_out_secs).round() as usize;
             }
         }
 
-        let eq_on = self.current_settings.eq_enabled;
-        let is_eq_active = eq_on
-            && (self.current_settings.bass_db.abs() > 0.05
-                || self.current_settings.mid_db.abs() > 0.05
-                || self.current_settings.treble_db.abs() > 0.05);
-        let is_graphic_active = eq_on && self.current_settings.eq_bands.iter().any(|v| v.abs() > 0.05);
+        let is_eq_active = self.gains.shelves;
+        let is_graphic_active = self.gains.graphic;
         let crossfeed_amt = self.current_settings.crossfeed.clamp(0.0, 1.0);
         let balance_amt = self.current_settings.balance.clamp(-1.0, 1.0);
         let is_crossfeed_active = self.channels == 2 && crossfeed_amt >= 0.01;
@@ -524,7 +541,7 @@ where
         // Pristine bit-perfect passthrough when DSP chain is flat/bypassed and not fading
         if !is_eq_active
             && !is_graphic_active
-            && (!eq_on || self.current_settings.preamp_db.abs() < 0.05)
+            && self.gains.preamp == 1.0
             && !self.current_settings.normalize
             && !is_crossfeed_active
             && !is_balance_active
@@ -534,24 +551,7 @@ where
         }
 
         if ch < self.channels {
-            let mut s64 = sample as f64;
-
-            // Optional auto-headroom attenuates only the composite curve's true excess peak
-            // so balanced EQ curves keep full perceived punch while heavy boosts never clip.
-            if self.current_settings.auto_headroom && (is_eq_active || is_graphic_active) {
-                let mut headroom = if is_graphic_active { self.graphic_headroom } else { 1.0 };
-                if is_eq_active {
-                    let max_shelf = self.current_settings
-                        .bass_db
-                        .max(self.current_settings.mid_db)
-                        .max(self.current_settings.treble_db)
-                        .max(0.0);
-                    if max_shelf > 0.05 {
-                        headroom *= 10.0f64.powf(-((max_shelf as f64) * 0.5).min(6.0) / 20.0);
-                    }
-                }
-                s64 *= headroom;
-            }
+            let mut s64 = sample as f64 * self.gains.input;
 
             if is_eq_active {
                 s64 = self.bass_states[ch].process(s64, &self.bass_coeffs);
@@ -564,9 +564,7 @@ where
                 }
             }
 
-            if eq_on && self.current_settings.preamp_db.abs() >= 0.05 {
-                s64 *= 10.0f64.powf(self.current_settings.preamp_db.clamp(-12.0, 12.0) as f64 / 20.0);
-            }
+            s64 *= self.gains.preamp;
 
             if is_crossfeed_active {
                 let input_ch = s64;
@@ -589,13 +587,14 @@ where
             sample = s64 as f32;
 
             if self.current_settings.normalize {
-                // 1. Stereo-linked RMS loudness leveler (Spotify -14 LUFS style, zero pumping/muffling)
+                // Track energy at the interleaved sample rate, apply one gain per frame.
                 let sr = self.sample_rate.max(8000.0);
                 let s_sq = sample * sample;
+                let rate = sr * self.channels as f32;
                 let rms_alpha = if s_sq > self.loudness_env {
-                    1.0 / (sr * 0.12)
+                    1.0 / (rate * 0.12)
                 } else {
-                    1.0 / (sr * 0.80)
+                    1.0 / (rate * 0.80)
                 };
                 self.loudness_env += rms_alpha * (s_sq - self.loudness_env);
 
@@ -725,6 +724,64 @@ mod tests {
             self.idx = (pos.as_secs_f32() * 48000.0) as usize;
             Ok(())
         }
+    }
+
+    #[test]
+    fn preset_switch_keeps_stereo_frames_aligned() {
+        let settings = Arc::new(Mutex::new(DspSettings::default()));
+        let input = rodio::buffer::SamplesBuffer::new(
+            std::num::NonZero::new(2).unwrap(), std::num::NonZero::new(48000).unwrap(),
+            vec![0.2f32; 12000],
+        );
+        let mut src = DspFilterSource::new(input, settings.clone());
+        for frame in 0..6000 {
+            if frame == 4000 { settings.lock().unwrap().preamp_db = -6.0; }
+            if frame == 5000 { settings.lock().unwrap().eq_enabled = false; }
+            let left = src.next().unwrap();
+            assert_eq!(left, src.next().unwrap());
+            if frame == 4500 { assert!((left - 0.1).abs() < 0.001); }
+            if frame == 5500 { assert_eq!(left, 0.2); }
+        }
+    }
+
+    #[test]
+    #[ignore = "processes an hour of stereo samples"]
+    fn hour_of_stereo_with_live_eq_changes() {
+        use rodio::Source as _;
+        let settings = Arc::new(Mutex::new(DspSettings::default()));
+        let data: Vec<f32> = (0..96000)
+            .map(|i| 0.25 * ((i / 2) as f32 * 0.23).sin())
+            .collect();
+        let source = rodio::buffer::SamplesBuffer::new(
+            std::num::NonZero::new(2).unwrap(),
+            std::num::NonZero::new(48000).unwrap(),
+            data,
+        )
+        .repeat_infinite();
+        let mut filter = DspFilterSource::new(source, settings.clone());
+        let mut peak = 0.0f32;
+        let hours = std::env::var("RMUSIC_SOAK_HOURS").ok()
+            .and_then(|s| s.parse::<usize>().ok()).unwrap_or(1).clamp(1, 24);
+        let seconds = hours * 3600;
+        for sec in 0..seconds {
+            if sec % 10 == 0 {
+                let mut s = settings.lock().unwrap();
+                s.eq_bands = std::array::from_fn(|i| ((sec / 10 + i) % 17) as f32 - 8.0);
+                s.preamp_db = (sec / 10 % 9) as f32 - 4.0;
+                s.normalize = sec % 60 < 30;
+                s.crossfeed = if sec % 30 == 0 { 0.25 } else { 0.0 };
+            }
+            let mut energy = 0.0f32;
+            for _ in 0..96000 {
+                let v = filter.next().unwrap();
+                assert!(v.is_finite() && v.abs() <= 1.0);
+                peak = peak.max(v.abs());
+                energy += v * v;
+            }
+            assert!(energy > 0.01);
+        }
+        println!("PASS {seconds} seconds, {} samples, {} EQ changes, peak {peak}",
+            seconds as u64 * 96000, seconds / 10);
     }
 
     fn measure_rms(freq: f32, settings: DspSettings) -> f32 {

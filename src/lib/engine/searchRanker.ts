@@ -16,38 +16,44 @@ function tokenize(s: string): string[] {
     );
 }
 
-// Damerau-Levenshtein distance (add/remove/substitute + one adjacent transposition).
-function damerauLevenshtein(a: string, b: string): number {
-  const m = a.length;
-  const n = b.length;
-  const d: number[][] = Array.from({ length: m + 1 }, (_, i) => {
-    const row = new Array(n + 1).fill(0);
-    row[0] = i;
-    return row;
-  });
-  for (let j = 0; j <= n; j++) d[0][j] = j;
-  for (let i = 1; i <= m; i++) {
-    for (let j = 1; j <= n; j++) {
-      const cost = a[i - 1] === b[j - 1] ? 0 : 1;
-      d[i][j] = Math.min(
-        d[i - 1][j] + 1,
-        d[i][j - 1] + 1,
-        d[i - 1][j - 1] + cost
-      );
-      if (i > 1 && j > 1 && a[i - 1] === b[j - 2] && a[i - 2] === b[j - 1]) {
-        d[i][j] = Math.min(d[i][j], d[i - 2][j - 2] + 1);
-      }
-    }
+// At most one edit on a prefix. Compare Unicode code points without a distance matrix.
+function fuzzyTokenMatch(query: string, candidate: string): boolean {
+  if (query.length < 3 || query.length > 128 || candidate.length < 2) return false;
+  const a = Array.from(query);
+  const b = Array.from(candidate.slice(0, query.length + 2));
+  if (a.length < 3 || b.length < a.length - 1) return false;
+  let i = 0;
+  while (i < a.length && a[i] === b[i]) i++;
+  if (i === a.length) return true;
+  function sameTail(x: number, y: number) {
+    while (x < a.length) if (a[x++] !== b[y++]) return false;
+    return true;
   }
-  return d[m][n];
+  return sameTail(i + 1, i + 1) || sameTail(i, i + 1)
+    || (b.length === a.length - 1 && sameTail(i + 1, i))
+    || (a[i] === b[i + 1] && a[i + 1] === b[i] && sameTail(i + 2, i + 2));
 }
 
-// Bounded single-typo match over token prefixes (handles transpositions and first-letter typos).
-function fuzzyTokenMatch(query: string, candidate: string): boolean {
-  if (query.length < 3 || candidate.length < 2) return false;
-  const slice = candidate.slice(0, Math.max(query.length, Math.min(candidate.length, query.length + 1)));
-  return damerauLevenshtein(query, slice.slice(0, query.length)) <= 1
-    || (Math.abs(candidate.length - query.length) <= 1 && damerauLevenshtein(query, candidate) <= 1);
+const versions = ['remix', 'live', 'karaoke', 'instrumental', 'cover', 'sped up', 'slowed',
+  'nightcore', 'backing track', '8d', 'acoustic'];
+
+function versionText(value: string) {
+  return ' ' + foldText(value).replace(/[^\p{L}\p{N}]+/gu, ' ').replace(/\bakustik\b/g, 'acoustic') + ' ';
+}
+
+export function spellingSuggestion(query: string, options: string[]) {
+  const wanted = tokenize(query);
+  if (!wanted.length || query.length > 120) return;
+  return options.find(text => {
+    const words = tokenize(text);
+    let edits = 0;
+    return words.length === wanted.length && words.every((w,i) => {
+      const q = wanted[i];
+      if (q === w) return true;
+      return ++edits === 1 && Math.abs(w.length - q.length) <= 1 &&
+        fuzzyTokenMatch(q, w) && fuzzyTokenMatch(w, q);
+    }) && edits === 1;
+  });
 }
 
 export class SearchRanker {
@@ -70,9 +76,9 @@ export class SearchRanker {
 
     const qTokens = tokenize(cleanQuery);
     const qTokenSet = new Set(qTokens);
-    // Variants the user did not ask for sink; asked-for variants stay neutral.
-    const UNWANTED = ['remix', 'live', 'karaoke', 'instrumental', 'cover', 'sped up', 'slowed', 'nightcore', 'backing track', '8d'];
-    const wantedVariants = UNWANTED.filter(v => cleanQuery.includes(v));
+    const queryWords = versionText(cleanQuery);
+    const wantedVariants = new Set(versions.filter(v => queryWords.includes(' ' + v + ' ')));
+    const normalizedQuery = foldText(normalizeTitle(cleanQuery));
 
     const scoredTracks = cleanTracks.map((t, index) => {
       let score = 0;
@@ -80,7 +86,9 @@ export class SearchRanker {
       const tNormArtist = foldText(normalizeArtist(t.artist));
       const titleWords = tokenize(tNormTitle);
       const artistWords = tokenize(tNormArtist);
-      const haystackRaw = foldText(`${t.title} ${t.artist}`);
+      const rawTitle = versionText(t.title);
+
+      if (/\b(official audio|official music video|official video)\b/i.test(rawResult.tracks[index].title)) score += 3;
 
       // Per-token coverage: exact word > word prefix > substring > fuzzy typo (title & artist).
       let covered = 0;
@@ -91,7 +99,7 @@ export class SearchRanker {
         else if (artistWords.some(w => w.startsWith(tok))) { score += 10; covered++; }
         else if (tNormTitle.includes(tok)) { score += 8; covered++; }
         else if (tNormArtist.includes(tok)) { score += 6; covered++; }
-        else if (wantedVariants.includes(tok) && haystackRaw.includes(tok)) { score += 14; covered++; }
+        else if (rawTitle.includes(' ' + tok + ' ')) { score += 14; covered++; }
         else if (titleWords.some(w => fuzzyTokenMatch(tok, w)) || artistWords.some(w => fuzzyTokenMatch(tok, w))) {
           score += 5;
           covered++;
@@ -100,7 +108,7 @@ export class SearchRanker {
       if (qTokens.length > 0 && covered === qTokens.length) score += 30; // every query token found
 
       // Exact / phrase bonuses (kept bounded below full coverage)
-      if (tNormTitle === cleanQuery || tNormTitle === foldText(normalizeTitle(cleanQuery))) score += 30;
+      if (tNormTitle === cleanQuery || tNormTitle === normalizedQuery) score += 30;
       else if (cleanQuery.length >= 2 && tNormTitle.startsWith(cleanQuery)) score += 18;
       else if (cleanQuery.length >= 2 && tNormTitle.includes(cleanQuery)) score += 10;
 
@@ -110,8 +118,10 @@ export class SearchRanker {
 
       // Unrequested variants (remix/live/karaoke/...) sink below the plain original.
       let penalty = 0;
-      for (const v of UNWANTED) {
-        if (!wantedVariants.includes(v) && haystackRaw.includes(v)) penalty += 18;
+      for (const v of versions) {
+        if (!rawTitle.includes(' ' + v + ' ')) continue;
+        if (wantedVariants.has(v)) score += 16;
+        else penalty += 18;
       }
       score -= Math.min(36, penalty);
 
@@ -122,7 +132,7 @@ export class SearchRanker {
 
       // Affinity is a tiebreak nudge only; it must never outrank text relevance.
       const affinity = tasteProfile.getAffinityScoreForTrack(t);
-      score += Math.min(6, affinity * 0.3);
+      score += Math.max(-6, Math.min(6, affinity * 0.3));
 
       if (tasteProfile.isBuried(t.id)) score -= 100;
 
@@ -131,6 +141,11 @@ export class SearchRanker {
     });
 
     scoredTracks.sort((a, b) => b.score - a.score);
+
+    const unique = new Map<string, TrackInfo>();
+    for (const { track } of scoredTracks) {
+      if (track.id && !unique.has(track.id)) unique.set(track.id, track);
+    }
 
     // 3. Clean artists
     const cleanArtists = (rawResult.artists || []).map(a => ({
@@ -158,7 +173,7 @@ export class SearchRanker {
     };
 
     return {
-      tracks: scoredTracks.map(s => s.track),
+      tracks: [...unique.values()],
       albums: byCoverage(rawResult.albums || [], a => a.name, a => a.artist),
       artists: byCoverage(cleanArtists, a => a.name),
       playlists: byCoverage(rawResult.playlists || [], p => p.name, p => p.author ?? '')

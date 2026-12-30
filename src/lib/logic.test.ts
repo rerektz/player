@@ -153,6 +153,13 @@ describe('storage debounce', () => {
 
 // ─── Interpolation + curated shuffle math ───
 describe('lyrics interpolation', () => {
+  it('keeps cached translations separate across tracks and revised lyrics', async () => {
+    const { lyricSourceKey } = await import('./lyricsTranslate');
+    const key = lyricSourceKey('A', ['one', 'two']);
+    expect(key).not.toBe(lyricSourceKey('B', ['one', 'two']));
+    expect(key).not.toBe(lyricSourceKey('A', ['one', 'new']));
+    expect(key).not.toBe(lyricSourceKey('A', ['onet', 'wo']));
+  });
   function interpolate(plain: string, duration: number) {
     const texts = plain.split('\n').filter((t) => t.trim());
     if (texts.length === 0 || duration <= 0) return [];

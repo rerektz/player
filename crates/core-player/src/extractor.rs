@@ -139,6 +139,46 @@ pub fn find_botguard_bin() -> std::path::PathBuf {
     std::path::PathBuf::from(bin_name)
 }
 
+const URL_CACHE_LIMIT: usize = 500;
+const URL_QUALITIES: [&str; 3] = ["saver", "normal", "high"];
+
+fn cache_stream(cache: &mut HashMap<String, ResolvedStream>, id: &str, stream: ResolvedStream) {
+    if stream.is_expired() { return; }
+    if cache.len() >= URL_CACHE_LIMIT && !cache.contains_key(id) {
+        // Keep warm URLs. Expired entries sort first, then those with the least life left.
+        let oldest = cache.iter().min_by_key(|(_, item)| item.expires_at)
+            .map(|(key, _)| key.clone());
+        if let Some(key) = oldest { cache.remove(&key); }
+    }
+    cache.insert(id.to_owned(), stream);
+}
+
+// Only prune URL metadata written by this cache, never media or in-progress writes.
+fn trim_url_files(dir: &std::path::Path, limit: usize) {
+    let Ok(files) = std::fs::read_dir(dir) else { return };
+    let mut urls = Vec::new();
+    for file in files.flatten() {
+        let name = file.file_name();
+        let Some(stem) = name.to_str().and_then(|s| s.strip_suffix(".json")) else { continue };
+        let id = match stem.rsplit_once('.') {
+            Some((id, quality)) if URL_QUALITIES.contains(&quality) => id,
+            Some(_) => continue,
+            None => stem,
+        };
+        if crate::downloader::sanitize_video_id(id) != id { continue; }
+        let Ok(meta) = file.metadata() else { continue };
+        if !meta.is_file() { continue; }
+        if let Ok(time) = meta.modified() { urls.push((time, file.path())); }
+    }
+    if limit > 0 && urls.len() > limit {
+        let excess = urls.len() - limit;
+        urls.select_nth_unstable_by_key(excess, |(time, _)| *time);
+        for (_, path) in urls.into_iter().take(excess) {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
 /// 1. `YtMusicExtractor`: Handles YouTube Music search, metadata, synchronized lyrics,
 /// and direct stream URL extraction (strictly prioritizing AAC `itag 140` then Opus `itag 251`).
 #[derive(Clone)]
@@ -395,19 +435,9 @@ impl YtMusicExtractor {
         self.url_cache.read().await.get(video_id).cloned()
     }
 
-    /// Bounded cache write: expired entries are dropped first, then a hard ceiling
-    /// keeps a long listening session from growing this map without limit.
     async fn put_cached_stream_url(&self, video_id: &str, resolved: ResolvedStream) {
         let mut cache = self.url_cache.write().await;
-        // Drop expired URLs eagerly: playing one later would fail with a dead CDN link.
-        cache.retain(|_, v| !v.is_expired());
-        if cache.len() >= 500 {
-            cache.retain(|_, v| !v.is_expired());
-            if cache.len() >= 500 {
-                cache.clear();
-            }
-        }
-        cache.insert(video_id.to_string(), resolved);
+        cache_stream(&mut cache, video_id, resolved);
     }
 
     /// Drop a media URL after the CDN rejects it; the next resolve must use a fresh URL.
@@ -417,14 +447,10 @@ impl YtMusicExtractor {
         let cache_dir = resolve_app_data_dir().join("stream_url_cache");
         let safe_id = crate::downloader::sanitize_video_id(video_id);
         let _ = tokio::task::spawn_blocking(move || {
-            // Remove every quality variant plus the legacy unkeyed file.
-            if let Ok(entries) = std::fs::read_dir(&cache_dir) {
-                for entry in entries.flatten() {
-                    let name = entry.file_name().to_string_lossy().to_string();
-                    if name == format!("{safe_id}.json") || name.starts_with(&format!("{safe_id}.")) {
-                        let _ = std::fs::remove_file(entry.path());
-                    }
-                }
+            // Rejection is on the retry path: do not scan the whole directory.
+            let _ = std::fs::remove_file(cache_dir.join(format!("{safe_id}.json")));
+            for q in URL_QUALITIES {
+                let _ = std::fs::remove_file(cache_dir.join(format!("{safe_id}.{q}.json")));
             }
         })
         .await;
@@ -449,7 +475,13 @@ impl YtMusicExtractor {
             if let Ok(bytes) = serde_json::to_vec(&resolved) {
                 let tmp = path.with_extension("json.tmp");
                 if std::fs::write(&tmp, bytes).is_ok() {
-                    let _ = std::fs::rename(&tmp, path);
+                    use std::sync::atomic::{AtomicUsize, Ordering};
+                    static WRITES: AtomicUsize = AtomicUsize::new(0);
+                    if std::fs::rename(&tmp, &path).is_ok()
+                        && WRITES.fetch_add(1, Ordering::Relaxed) % 64 == 0
+                    {
+                        if let Some(dir) = path.parent() { trim_url_files(dir, URL_CACHE_LIMIT); }
+                    }
                 }
             }
         });
@@ -3178,7 +3210,7 @@ pub async fn get_home_feed(&self, recent_artists: Vec<String>, region: Option<St
         let cache_file = cache_dir.join(format!("{}.json", crate::downloader::sanitize_video_id(video_id)));
         if let Ok(content) = std::fs::read_to_string(&cache_file) {
             if let Ok(cached) = serde_json::from_str::<TrackLyrics>(&content) {
-                if !cached.lines.is_empty() {
+                if cached.video_id == video_id && !cached.lines.is_empty() {
                     return Ok(cached);
                 }
             }
@@ -4135,6 +4167,44 @@ pub async fn translate_lyrics_lines(lines: Vec<String>, target_lang: &str) -> Re
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn url_cache_stays_warm_across_ten_thousand_inserts() {
+        let mut cache = HashMap::new();
+        for i in 0..10_000u64 {
+            let id = i.to_string();
+            let stream = ResolvedStream {
+                video_id: id.clone(), url: String::new(), itag: 140, mime_hint: String::new(),
+                bitrate: 128000, content_length: None, expires_at: 5_000_000_000 + i,
+                duration_secs: 180, title: String::new(), artist: String::new(),
+                thumbnail_url: String::new(), is_local: false, canvas_url: None,
+            };
+            cache_stream(&mut cache, &id, stream);
+            assert_eq!(cache.len(), URL_CACHE_LIMIT.min(i as usize + 1));
+        }
+        assert!(cache.contains_key("9500") && !cache.contains_key("9499"));
+        let mut expired = cache["9999"].clone();
+        expired.expires_at = 0;
+        cache_stream(&mut cache, "9999", expired);
+        assert!(!cache["9999"].is_expired());
+    }
+
+    #[test]
+    fn disk_trim_only_touches_completed_url_files() {
+        let dir = std::env::temp_dir().join(format!("rmusic_url_test_{}_{}",
+            std::process::id(), SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()));
+        std::fs::create_dir(&dir).unwrap();
+        for name in ["a.high.json", "b.saver.json", "c.normal.json", "d.json",
+                     "e.high.json.tmp", "song.m4a", "f.other.json"] {
+            std::fs::write(dir.join(name), b"test").unwrap();
+        }
+        trim_url_files(&dir, 2);
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 5);
+        for name in ["e.high.json.tmp", "song.m4a", "f.other.json"] {
+            assert!(dir.join(name).exists());
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn parses_multi_timestamp_lrc_lines() {

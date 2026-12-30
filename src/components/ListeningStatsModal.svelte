@@ -1,4 +1,8 @@
 <script lang="ts">
+  import { monthKey, periodTotals } from '../lib/discovery';
+  const period = monthKey(new Date());
+  const month = periodTotals(period);
+  const year = periodTotals(period.slice(0, 4));
   import type { TrackInfo, CustomPlaylist, ResolvedStream } from '../types';
   import Icon from './Icon.svelte';
 
@@ -99,11 +103,21 @@
 
     <!-- Content -->
     <div class="flex-1 overflow-y-auto p-5 space-y-5 no-scrollbar">
-      <!-- 4 Quick Stats Cards -->
+      <section class="grid grid-cols-2 gap-3">
+        {#each [[period, month], [period.slice(0,4), year]] as [label, totals]}
+          {#if typeof totals !== 'string'}
+            <div class="p-4 rounded-2xl bg-panel border border-white/[0.06]">
+              <p class="text-xs text-muted-fg">{label} · This device</p>
+              <div class="font-bold text-xl tabular-nums">{Math.floor(totals.seconds / 60)} min</div>
+              <p class="text-xs text-muted-fg">{totals.plays} starts</p>
+            </div>
+          {/if}
+        {/each}
+      </section>
       <div class="grid grid-cols-2 gap-3">
         <div class="p-4 rounded-2xl bg-panel border border-white/[0.06] space-y-1">
           <div class="text-xs text-muted-fg">Total Plays</div>
-          <div class="text-2xl font-black text-white tabular-nums">{totalLifetimePlays.toLocaleString()} <span class="text-xs text-muted-fg font-normal">• {totalMinutes}m</span></div>
+          <div class="text-2xl font-black text-white tabular-nums">{totalLifetimePlays.toLocaleString()} <span class="text-xs text-muted-fg font-normal">• ~{totalMinutes}m recent</span></div>
         </div>
 
         <div class="p-4 rounded-2xl bg-panel border border-white/[0.06] space-y-1">

@@ -1,4 +1,6 @@
 <script lang="ts">
+  import { deviceProfiles, setProfile, applyProfile } from '../lib/preferences';
+  let profiles = $state.raw(deviceProfiles());
   import { invoke } from '@tauri-apps/api/core';
   import { onMount } from 'svelte';
   import type { AudioDeviceInfo } from '../types';
@@ -6,6 +8,7 @@
   import Icon from './Icon.svelte';
 
   interface Props {
+    onEqChange?: (active: boolean) => void;
     onClose: () => void;
     onShowToast: (msg: string) => void;
     isCloudLoggedIn?: boolean;
@@ -20,6 +23,7 @@
   }
 
   let {
+    onEqChange,
     onClose,
     onShowToast,
     isCloudLoggedIn = false,
@@ -52,7 +56,7 @@
     try {
       const list = await invoke<AudioDeviceInfo[]>('get_audio_devices');
       devices = list;
-      if (!currentDeviceName && list.length > 0) {
+      if (!list.some(d => d.name === currentDeviceName) && list.length > 0) {
         const def = list.find((d) => d.is_default) || list[0];
         currentDeviceName = def.name;
       }
@@ -68,6 +72,12 @@
       await invoke('set_audio_device', { deviceName: device.name });
       currentDeviceName = device.name;
       localStorage.setItem('rmusic_selected_device', device.name);
+      const active = await applyProfile(device.name).catch(() => {
+        onShowToast('Output switched, but its EQ could not be restored');
+        return null;
+      });
+      if (active === null) return;
+      if (active !== undefined) onEqChange?.(active);
       onShowToast(`Output audio dialihkan ke: ${device.name}`);
     } catch (e: any) {
       onShowToast(`Failed to switch device: ${String(e)}`);
@@ -286,6 +296,18 @@
                 </div>
               {/if}
             </button>
+            {#if isActive}
+              <div class="flex gap-3 px-3 pb-2 text-xs">
+                <button class="rounded-full bg-white/10 px-3 py-2" onclick={() => {
+                  const ok = setProfile(dev.name);
+                  profiles = deviceProfiles();
+                  onShowToast(ok ? 'EQ saved for this output' : 'Could not save EQ');
+                }}>{profiles.has(dev.name) ? 'Update saved EQ' : 'Save current EQ for this output'}</button>
+                {#if profiles.has(dev.name)}
+                  <button class="text-muted-fg" onclick={() => { setProfile(dev.name, true); profiles = deviceProfiles(); }}>Forget EQ</button>
+                {/if}
+              </div>
+            {/if}
           {/each}
         {/if}
       </div>

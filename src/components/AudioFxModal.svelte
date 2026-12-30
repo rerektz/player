@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { presets, readEq, writeEq, presetValues, customFromStorage } from '../lib/equalizer';
   import Icon from './Icon.svelte';
   import { invoke } from '@tauri-apps/api/core';
   import { onMount } from 'svelte';
@@ -36,17 +37,7 @@
   }: Props = $props();
 
   const eqFrequencies = [31, 62, 125, 250, 500, 1000, 2000, 4000, 8000, 16000];
-  const presets = [
-    { id: 'flat', name: 'Flat', desc: 'Reference bit-accurate response', bands: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0] },
-    { id: 'instrument_clarity', name: 'Instrument Clarity', desc: 'Cuts 250Hz mud & lifts 2–16kHz string pluck, attack & micro-detail', bands: [0.5, 1, -0.5, -1.5, 0.5, 1, 2.5, 4, 3.5, 3] },
-    { id: 'vocal', name: 'Vocal Clarity', desc: 'Focused midrange & crisp presence', bands: [-1, -0.5, 0, 0.5, 1.5, 2.5, 3, 2, 1, 0.5] },
-    { id: 'harman_iem', name: 'Harman IEM', desc: 'Clean sub-bass & clear upper-mid target', bands: [3.5, 2.5, 0.5, -1, 0, 0.5, 2, 3, 1.5, 0.5] },
-    { id: 'harman_oe', name: 'Harman Over-Ear', desc: 'Balanced studio headphone curve', bands: [4, 3, 1, -0.5, 0, 0.5, 1.5, 2.5, 1, 0] },
-    { id: 'sub_bass', name: 'Sub-Bass Tight', desc: 'Deep 31-62Hz punch with zero mud', bands: [5.5, 4, 1.5, -0.5, 0, 0, 0.5, 1, 1.5, 1] },
-    { id: 'warm', name: 'Warm Analog', desc: 'Full low-mids & relaxed top end', bands: [2.5, 2, 1.5, 1, 0.5, 0, -0.5, -1, -1.5, -2] },
-    { id: 'acoustic', name: 'Acoustic', desc: 'Natural timbre & airy detail', bands: [1.5, 1, 0.5, 0, 0.5, 1, 1.5, 2.5, 2, 1.5] },
-    { id: 'night', name: 'Night', desc: 'Reduced sub rumble & soft peaks', bands: [-3, -2, -0.5, 0.5, 1, 1, 0.5, -1, -2, -3] }
-  ] as const;
+
 
   let activePreset = $state<string>('flat');
   let graphicBands = $state<number[]>(Array(10).fill(0));
@@ -89,18 +80,7 @@
     return { pts, line, area };
   });
 
-  function loadCustomPresets() {
-    try {
-      const raw = localStorage.getItem('rmusic_eq_custom_presets');
-      if (raw) {
-        const parsed = JSON.parse(raw);
-        if (Array.isArray(parsed)) {
-          customPresets = parsed.filter((p) => p && typeof p.name === 'string' && Array.isArray(p.bands));
-        }
-      }
-    } catch {}
-  }
-  loadCustomPresets();
+
 
   function persistEqState() {
     localStorage.setItem('rmusic_eq_preset', activePreset);
@@ -119,7 +99,7 @@
     onEqActiveChange?.(
       (eqEnabled && hasActiveShaping) || crossfeed >= 0.01 || Math.abs(balance) >= 0.01
     );
-    invoke('set_equalizer', {
+    writeEq({
       bass: 0,
       mid: 0,
       treble: 0,
@@ -129,7 +109,7 @@
       autoHeadroom,
       crossfeed,
       balance
-    }).catch(() => {});
+    }).catch(() => onShowToast('Could not apply EQ'));
   }
 
   function saveCustomPreset() {
@@ -145,7 +125,7 @@
     customPresets = [...customPresets, { name, bands: [...graphicBands], preamp: preampDb }];
     localStorage.setItem('rmusic_eq_custom_presets', JSON.stringify(customPresets));
     newPresetName = '';
-    activePreset = 'custom';
+    activePreset = 'custom/' + name;
     persistEqState();
     onShowToast(`Preset "${name}" saved`);
   }
@@ -153,10 +133,9 @@
   function applyCustomPreset(idx: number) {
     const p = customPresets[idx];
     if (!p) return;
-    graphicBands = Array.isArray(p.bands) && p.bands.length === 10 ? p.bands.map(Number) : Array(10).fill(0);
-    preampDb = Number.isFinite(p.preamp) ? p.preamp : 0;
+    ({ bands: graphicBands, preamp: preampDb } = presetValues(p));
     eqEnabled = true;
-    activePreset = 'custom';
+    activePreset = 'custom/' + p.name;
     persistEqState();
     applyEqDsp();
     onShowToast(`Preset applied: ${p.name}`);
@@ -165,6 +144,10 @@
   function deleteCustomPreset(idx: number) {
     const p = customPresets[idx];
     if (!p) return;
+    if (activePreset === 'custom/' + p.name) {
+      activePreset = 'custom';
+      persistEqState();
+    }
     customPresets = customPresets.filter((_, i) => i !== idx);
     localStorage.setItem('rmusic_eq_custom_presets', JSON.stringify(customPresets));
     onShowToast(`Preset "${p.name}" deleted`);
@@ -174,41 +157,9 @@
     const savedSpeed = localStorage.getItem('rmusic_speed');
     if (savedSpeed) playbackSpeed = Number(savedSpeed);
 
-    const legacyMap: Record<string, string> = {
-      normal: 'flat',
-      bass: 'sub_bass',
-      electronic: 'harman_iem',
-      rock: 'harman_oe',
-      instrumental: 'acoustic'
-    };
-    const savedPreset = localStorage.getItem('rmusic_eq_preset');
-    if (savedPreset) {
-      const mapped = legacyMap[savedPreset] || savedPreset;
-      const found = presets.find((x) => x.id === mapped);
-      activePreset = found ? found.id : savedPreset === 'custom' ? 'custom' : 'flat';
-    }
-
-    const savedBands = localStorage.getItem('rmusic_eq_bands');
-    if (savedBands) {
-      try {
-        const parsed = JSON.parse(savedBands);
-        if (Array.isArray(parsed) && parsed.length === 10) graphicBands = parsed.map(Number);
-      } catch {}
-    }
-    const savedPreamp = localStorage.getItem('rmusic_eq_preamp');
-    if (savedPreamp !== null) preampDb = Number(savedPreamp);
-
-    const savedEqEn = localStorage.getItem('rmusic_eq_enabled');
-    if (savedEqEn !== null) eqEnabled = savedEqEn !== 'false';
-
-    const savedHeadroom = localStorage.getItem('rmusic_eq_auto_headroom');
-    if (savedHeadroom !== null) autoHeadroom = savedHeadroom !== 'false';
-
-    const savedCf = localStorage.getItem('rmusic_eq_crossfeed');
-    if (savedCf !== null && Number.isFinite(Number(savedCf))) crossfeed = Number(savedCf);
-
-    const savedBal = localStorage.getItem('rmusic_eq_balance');
-    if (savedBal !== null && Number.isFinite(Number(savedBal))) balance = Number(savedBal);
+    customPresets = customFromStorage(localStorage.getItem('rmusic_eq_custom_presets'));
+    ({ activePreset, bands: graphicBands, preamp: preampDb, eqEnabled, autoHeadroom, crossfeed, balance }
+      = readEq(key => localStorage.getItem(key)));
 
     const savedNorm = localStorage.getItem('rmusic_eq_norm');
     if (savedNorm !== null) {
@@ -224,15 +175,13 @@
       crossfade = crossfadeSeconds;
     }
 
-    applyEqDsp();
-    applyNormDsp();
   });
 
   function applyPreset(id: string) {
     activePreset = id;
     const found = presets.find((x) => x.id === id);
     if (found) {
-      graphicBands = [...found.bands];
+      ({ bands: graphicBands, preamp: preampDb } = presetValues(found));
       eqEnabled = true;
       persistEqState();
       applyEqDsp();
@@ -424,14 +373,15 @@
           </div>
         </div>
 
-        <!-- Symmetrical 3x3 Presets Grid -->
+        <!-- Presets -->
         <div class="grid grid-cols-3 gap-1.5">
           {#each presets as pr}
             <button
               type="button"
               onclick={() => applyPreset(pr.id)}
               title={pr.desc}
-              class="py-2 px-1.5 rounded-xl text-[11px] font-semibold text-center truncate transition-[background-color,color,transform,opacity,width,height] border cursor-pointer {activePreset === pr.id && eqEnabled ? 'bg-white text-black border-transparent shadow-sm' : 'bg-white/[0.05] border-white/[0.06] text-white/75 hover:text-white hover:bg-white/[0.1]'}"
+              aria-pressed={activePreset === pr.id && eqEnabled}
+              class="min-h-11 py-1.5 px-1 rounded-xl text-[11px] leading-tight font-semibold text-center text-balance transition-[background-color,color,transform,opacity,width,height] border cursor-pointer {activePreset === pr.id && eqEnabled ? 'bg-white text-black border-transparent shadow-sm' : 'bg-white/[0.05] border-white/[0.06] text-white/75 hover:text-white hover:bg-white/[0.1]'}"
             >
               {pr.name}
             </button>
@@ -446,6 +396,8 @@
               <div class="inline-flex items-center rounded-xl bg-white/[0.06] border border-white/[0.08] pl-2.5 pr-1.5 py-1 gap-1">
                 <button
                   type="button"
+                  aria-pressed={eqEnabled && activePreset === 'custom/' + cp.name}
+                  class:underline={eqEnabled && activePreset === 'custom/' + cp.name}
                   onclick={() => applyCustomPreset(i)}
                   class="text-[11px] font-semibold text-white hover:text-white/85 cursor-pointer"
                 >

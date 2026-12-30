@@ -89,6 +89,18 @@ export function toggleRomanize(): boolean {
   return next;
 }
 
+// Also distinguish revised lyrics with the same number of lines.
+export function lyricSourceKey(trackId: string, texts: string[]): string {
+  let version = 0;
+  for (const text of texts) {
+    for (let i = 0; i < text.length; i++) {
+      version = (Math.imul(version, 31) + text.charCodeAt(i)) | 0;
+    }
+    version = (Math.imul(version, 31) + 10) | 0;
+  }
+  return `${trackId}:${texts.length}:${version}`;
+}
+
 /**
  * Fetches romanized (Latin-script) lines for CJK/Korean lyrics via the native
  * `romanize_lyrics` command. Mirrors getOrFetchTranslation: 1:1 line alignment,
@@ -101,7 +113,7 @@ export async function getOrFetchRomanization(
   if (!trackId || !lines || lines.length === 0) return [];
 
   const rawTexts = lines.map((l) => (typeof l === 'string' ? l : l.text || ''));
-  const cacheKey = `roman_${trackId}`;
+  const cacheKey = `roman_${lyricSourceKey(trackId, rawTexts)}`;
 
   const cached = loadJSON<string[]>(ROMAN_STORAGE_PREFIX + cacheKey);
   if (Array.isArray(cached) && cached.length === rawTexts.length) {
@@ -337,13 +349,14 @@ export async function getOrFetchTranslation(
   const rawTexts = lines.map((l) => (typeof l === 'string' ? l : l.text || ''));
 
   // 1. Check memory / persistent cache
-  const cached = getCachedTranslation(trackId, lang);
+  const sourceKey = lyricSourceKey(trackId, rawTexts);
+  const cached = getCachedTranslation(sourceKey, lang);
   if (cached && cached.length === rawTexts.length) {
     return cached;
   }
 
   // 2. Check deduplication for in-flight requests
-  const flightKey = buildCacheKey(trackId, lang);
+  const flightKey = buildCacheKey(sourceKey, lang);
   if (IN_FLIGHT.has(flightKey)) {
     return IN_FLIGHT.get(flightKey)!;
   }
@@ -378,7 +391,7 @@ export async function getOrFetchTranslation(
               }
             }
             if (nonEmptyCount === 0 || translatedCount >= Math.max(1, Math.floor(nonEmptyCount * 0.5))) {
-              saveCachedTranslation(trackId, translatedResult, lang);
+              saveCachedTranslation(sourceKey, translatedResult, lang);
             }
             return translatedResult;
           }
@@ -482,7 +495,7 @@ export async function getOrFetchTranslation(
         (nonEmptyCount === 0 || (translatedCount >= Math.max(1, Math.floor(nonEmptyCount * 0.5)) && !anyChunkFailed)) &&
         translatedResult.length === rawTexts.length
       ) {
-        saveCachedTranslation(trackId, translatedResult, lang);
+        saveCachedTranslation(sourceKey, translatedResult, lang);
       }
       return translatedResult;
     } finally {

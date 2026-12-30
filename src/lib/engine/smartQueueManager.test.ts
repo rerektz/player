@@ -99,3 +99,46 @@ describe('multi-seed radio blending & artist spread', () => {
     expect(next[1].artist).not.toBe('Artist A');
   });
 });
+
+it('filters the fallback too when all radio picks are ineligible', async () => {
+  const mgr = new SmartQueueManager();
+  const seed = track({ id: 'seed', title: 'Seed' });
+  const recent = track({ id: 'recent', title: 'Recent' });
+  mgr.logTrackPlayed(recent);
+  const invalid = [seed, recent, track({ id: 'long', title: 'Mix', duration_secs: 7200 })];
+  const good = track({ id: 'good', title: 'Fresh' });
+  const invoke = async <T>(cmd: string) =>
+    (cmd === 'fetch_radio' ? invalid : [...invalid, good, good]) as T;
+  expect(await mgr.getNextMultiSeedRadio(invoke, seed, [])).toEqual([good]);
+  expect(await mgr.getNextMultiSeedRadio(async <T>() => invalid as T, seed, [])).toEqual([]);
+});
+
+it('compares source positions equally and counts each seed only once', async () => {
+  const mgr = new SmartQueueManager();
+  mgr.logTrackCompleted(track({ id: 'previous', title: 'Previous' }));
+  const seed = track({ id: 'now', title: 'Now' });
+  const rows = ['a', 'b', 'c'].map(id => track({ id, title: id, artist: id }));
+  const invoke = async <T>(_cmd: string, args?: any) =>
+    (args.videoId === 'now' ? [rows[0], rows[1], rows[1]] : [rows[2]]) as T;
+  expect((await mgr.getNextMultiSeedRadio(invoke, seed, [])).map(t => t.id)).toEqual(['a', 'c', 'b']);
+});
+
+it('filters large queues by id, overlapping artist, history and alternate uploads', () => {
+  const mgr = new SmartQueueManager();
+  const existing = Array.from({ length: 10000 }, (_, i) => track({ id: String(i), title: 'Song ' + i }));
+  const recent = track({ id: 'recent', title: 'Earlier', artist: 'Artist' });
+  mgr.logTrackPlayed(recent);
+  const ok = track({ id: 'other', title: 'Song 9999', artist: 'Someone Else' });
+  const candidates = [
+    track({ id: '9999', title: 'Renamed' }),
+    track({ id: 'duplicate', title: 'Song 9999 (Official Video)', artist: 'Artist & Friend' }),
+    track({ id: 'older', title: 'Earlier (Official Audio)' }),
+    ok,
+    { ...ok, id: 'alternate' },
+    track({ id: 'unknown1', title: 'Same', artist: 'Unknown Artist' }),
+    track({ id: 'unknown2', title: 'Same', artist: 'Unknown Artist' })
+  ];
+  expect(mgr.filterAndDeduplicate(candidates, existing).map(t => t.id))
+    .toEqual(['other', 'unknown1', 'unknown2']);
+  expect(mgr.filterAndDeduplicate([candidates[0]], [])).toEqual([candidates[0]]);
+});

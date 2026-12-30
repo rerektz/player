@@ -1,4 +1,5 @@
 export interface LyricLine {
+  words?: { time: number; text: string }[];
   start_secs: number;
   start_time?: number;
   text: string;

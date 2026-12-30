@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { packBackup, restoreBackup } from '../lib/preferences';
   import { onMount, tick } from 'svelte';
   import { invoke } from '@tauri-apps/api/core';
   import { getVersion } from '@tauri-apps/api/app';
@@ -11,7 +12,7 @@
   import Icon from './Icon.svelte';
   import { accents, resolveAccent } from '../colorExtractor';
 
-  let appVersion = $state('0.6.10');
+  let appVersion = $state('0.6.11');
   let checkingUpdate = $state(false);
   let foundUpdate = $state<UpdateInfo | null>(null);
   let updateStatus = $state('');
@@ -137,7 +138,9 @@
   let isScanningStorage = $state(false);
 
   let cacheSizeMb = $state<number | null>(null);
-  let eqPreset = $state((typeof localStorage !== 'undefined' && localStorage.getItem('rmusic_eq_preset')) || 'Flat');
+  import { presets, readEq } from '../lib/equalizer';
+  const eqId = typeof localStorage === 'undefined' ? 'flat' : readEq(key => localStorage.getItem(key)).activePreset;
+  const eqPreset = presets.find(p => p.id === eqId)?.name ?? (eqId.startsWith('custom/') ? eqId.slice(7) : 'Custom');
   let bodyScrollEl = $state<HTMLElement | null>(null);
   let savedOverviewScroll = 0;
   // svelte-ignore state_referenced_locally
@@ -325,7 +328,8 @@
 
   async function handleExportBackup() {
     try {
-      const json = await invoke<string>('export_backup_json');
+      await pendingSave;
+      const json = packBackup(await invoke<string>('export_backup_json'));
       const blob = new Blob([json], { type: 'application/json' });
       const url = URL.createObjectURL(blob);
       const a = document.createElement('a');
@@ -346,9 +350,11 @@
     input.onchange = async (e: any) => {
       const file = e.target?.files?.[0];
       if (!file) return;
-      const text = await file.text();
+      if (!window.confirm('Replace your current library and restore saved preferences?')) return;
       try {
-        await invoke('import_backup_json', { jsonStr: text });
+        if (file.size > 32000000) throw Error('Backup too large');
+        await pendingSave;
+        await restoreBackup(await file.text(), jsonStr => invoke('import_backup_json', { jsonStr }));
         onShowToast('Library imported! Reloading...');
         setTimeout(() => window.location.reload(), 1200);
       } catch (err) {
@@ -864,7 +870,7 @@
                   </div>
                   <div class="min-w-0 flex-1">
                     <h4 class="text-sm font-semibold text-white">Your data</h4>
-                    <p class="text-xs text-muted-fg mt-0.5">Backup &amp; restore playlists (JSON)</p>
+                    <p class="text-xs text-muted-fg mt-0.5">Library, history, audio &amp; appearance (JSON)</p>
                   </div>
                 </div>
                 <Icon name="chevron-right" size={15} class="text-muted-fg/80 shrink-0 ml-2" />
@@ -1138,13 +1144,13 @@
                     onchange={save}
                     class="am-range w-full"
                   />
-                  <p class="text-xs text-muted-fg">Smooth gapless transitions between tracks</p>
+                  <p class="text-xs text-muted-fg">Maximum overlap. Short tracks use less, and consecutive tracks on the same album play without overlap.</p>
                 </div>
 
                 <div class="p-4 flex items-center justify-between gap-3">
                   <div>
                     <h4 class="text-sm font-semibold text-white">Gapless Audio Prefetch</h4>
-                    <p class="text-xs text-muted-fg mt-0.5">Preloads 15 seconds of the next track for instant playback</p>
+                    <p class="text-xs text-muted-fg mt-0.5">Prepares the next track when the current stream has finished downloading</p>
                   </div>
                   <input
                     type="checkbox"
