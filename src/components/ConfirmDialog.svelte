@@ -13,10 +13,14 @@
   $effect(() => {
     if (!open) return;
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') onCancel();
+      if (e.key === 'Escape' && !e.isComposing && !e.repeat) {
+        e.preventDefault();
+        e.stopPropagation();
+        onCancel();
+      }
     };
-    window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
+    window.addEventListener('keydown', onKey, true);
+    return () => window.removeEventListener('keydown', onKey, true);
   });
 </script>
 
@@ -27,6 +31,7 @@
     <!-- svelte-ignore a11y_click_events_have_key_events -->
     <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
     <div
+      data-input-overlay
       role="dialog"
       aria-modal="true"
       aria-label={title}

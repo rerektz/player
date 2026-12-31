@@ -106,3 +106,14 @@ it.each(['coldpaly', 'coldlay', 'coldxplay', 'coldplzy'])('matches the typo %s',
   const rows = result([track({ id: 'other' }), track({ id: 'right', artist: 'Coldplay' })]);
   expect(ids(ranker.reRankSearchResults(rows, query))[0]).toBe('right');
 });
+
+it('merges near-identical uploads but retains live and alternate edits', () => {
+  const r = ranker.reRankSearchResults(result([
+    track({ id: 'a', title: 'Ocean' }),
+    track({ id: 'b', title: 'Ocean (Official Audio)', duration_secs: 181 }),
+    track({ id: 'c', title: 'Ocean (Live)' }),
+    track({ id: 'd', title: 'Ocean', duration_secs: 240 })
+  ]), 'ocean');
+  expect(r.tracks).toHaveLength(3);
+  expect(ids(r)).toEqual(expect.arrayContaining(['c', 'd']));
+});

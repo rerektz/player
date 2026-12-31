@@ -21,6 +21,31 @@ export function cloudWindow(snapshot: QueueSnapshot): QueueSnapshot {
   };
 }
 
+// A queue can contain the same recording at different positions.
+export function trackSlot(tracks: TrackInfo[], index: number, id: string) {
+  return tracks[index]?.id === id ? index : tracks.findIndex(t => t.id === id);
+}
+
+export function validQueueTrack(track: TrackInfo | null | undefined): track is TrackInfo {
+  return !!track && typeof track.id === 'string' && !!track.id.trim() &&
+    typeof track.title === 'string' && typeof track.artist === 'string';
+}
+
+// Preserve the selected occurrence when bounding a transfer or receiving a
+// truncated queue from an older client. Device-local tracks cannot be moved.
+export function transferQueue(tracks: TrackInfo[], index: number, track: TrackInfo) {
+  if (!validQueueTrack(track) || track.id.startsWith('local_')) return null;
+  const slot = tracks[index]?.id === track.id ? index : tracks.findIndex(t => t?.id === track.id);
+  if (slot < 0) return { queue: [track], queueIndex: 0 };
+  const window = queueWindow(tracks, slot, 50);
+  window.tracks[window.queueIndex] = track;
+  const eligible = (item: TrackInfo) => validQueueTrack(item) && !item.id.startsWith('local_');
+  return {
+    queue: window.tracks.filter(eligible),
+    queueIndex: window.tracks.slice(0, window.queueIndex).filter(eligible).length,
+  };
+}
+
 export function restoreSelection(
   checkpoint: Partial<QueueSnapshot> & { currentTrack: TrackInfo; absoluteIndex?: number },
   saved: QueueSnapshot | null,
@@ -38,4 +63,15 @@ export function restoreSelection(
   // Legacy checkpoints could omit the active track entirely after slot 100.
   if (queueIndex < 0) return { tracks: [currentTrack], queueIndex: 0 };
   return { tracks, queueIndex, revision: useFull && raw.length === tracks.length ? revision : undefined };
+}
+
+export function offlineSlot(tracks: TrackInfo[], index: number, step: 1 | -1, wrap: boolean, downloaded: Set<string>) {
+  for (let n = 1; n <= tracks.length; n++) {
+    const offset = index + n * step;
+    if (!wrap && (offset < 0 || offset >= tracks.length)) return null;
+    const slot = (offset + tracks.length) % tracks.length;
+    const id = tracks[slot].id;
+    if (id.startsWith('local_') || downloaded.has(id)) return slot;
+  }
+  return null;
 }

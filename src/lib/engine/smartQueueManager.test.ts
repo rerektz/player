@@ -1,7 +1,8 @@
 // Queue dedup + taste bounds: unknown-artist false positives and unbounded scores.
 import { describe, it, expect } from 'vitest';
 import { SmartQueueManager } from './smartQueueManager';
-import { TasteProfileManager } from './tasteProfile';
+import { discoverWeekly } from './weekly';
+import { tasteProfile, TasteProfileManager } from './tasteProfile';
 import type { TrackInfo } from '../../types';
 
 const track = (over: Partial<TrackInfo> = {}): TrackInfo => ({
@@ -34,6 +35,20 @@ describe('isSameSong', () => {
 });
 
 describe('taste score bounds', () => {
+  it('counts separate play and skip cycles and respects a later like', () => {
+    const tp = new TasteProfileManager();
+    const t = track({ id: 'real-skip' });
+    for (let n = 1; n <= 3; n++) {
+      tp.recordPlayStart(t);
+      tp.recordTrackEvent(t, 'skip_fast', 4, 180);
+      expect(tp.isBuried(t.id)).toBe(n === 3);
+    }
+    tp.recordPlayStart(t);
+    expect(tp.isBuried(t.id)).toBe(true);
+    tp.recordTrackEvent(t, 'explicit_like');
+    expect(tp.isBuried(t.id)).toBe(false);
+  });
+
   it('caps track and artist scores after endless repeat loops', () => {
     const tp = new TasteProfileManager();
     const t = track({ id: 'loop1', title: 'Loop Me', artist: 'Looper' });
@@ -60,6 +75,9 @@ describe('taste score bounds', () => {
     expect(tp.isBuried('bury1')).toBe(true);
     tp.getTrackAffinity('bury1')!.buriedUntil = Date.now() - 1;
     expect(tp.isBuried('bury1')).toBe(false);
+    tp.recordPlayStart(t);
+    tp.recordTrackEvent(t, 'skip_fast');
+    expect(tp.isBuried(t.id)).toBe(false);
   });
 
   it('does not count fast skips toward time-of-day top artists', () => {
@@ -141,4 +159,34 @@ it('filters large queues by id, overlapping artist, history and alternate upload
   expect(mgr.filterAndDeduplicate(candidates, existing).map(t => t.id))
     .toEqual(['other', 'unknown1', 'unknown2']);
   expect(mgr.filterAndDeduplicate([candidates[0]], [])).toEqual([candidates[0]]);
+});
+
+it('weekly choices are stable, spread artists, and omit known and hidden tracks', () => {
+  const pool = Array.from({ length: 20 }, (_, i) => track({ id: 'w'+i, title: 'Song '+i, artist: 'A'+(i%10) }));
+  const known = [pool[0]];
+  tasteProfile.setHidden('w1', true);
+  try {
+    const picks = discoverWeekly(pool, known, 1711972800000);
+    expect(picks.length).toBe(10);
+    expect(picks.map(t=>t.id)).not.toContain('w1');
+    expect(picks.map(t=>t.id)).not.toContain('w0');
+    expect(new Set(picks.map(t => t.artist)).size).toBe(10);
+    expect(discoverWeekly(pool, known, 1711972801000)).toEqual(picks);
+    expect(discoverWeekly(pool, known, 1711972800000 + 604800000)).not.toEqual(picks);
+  } finally { tasteProfile.resetHidden(); }
+});
+
+it('pauses taste updates and decays history before a new play', () => {
+  const tp = new TasteProfileManager();
+  const t = track({ id: 'rewind' });
+  tp.recordTrackEvent(t, 'completion');
+  tp.getTrackAffinity(t.id)!.lastPlayed -= 20 * 86400000;
+  expect(tp.rewind().map(t => t.videoId)).toContain(t.id);
+  tp.paused = true;
+  tp.recordPlayStart(t);
+  expect(tp.getTrackAffinity(t.id)?.score).toBe(4);
+  tp.paused = false;
+  tp.recordPlayStart(t);
+  expect(tp.getTrackAffinity(t.id)!.score).toBeLessThan(3);
+  expect(tp.rewind()).toHaveLength(0);
 });

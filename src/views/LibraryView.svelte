@@ -381,7 +381,7 @@ import type { TrackInfo, DownloadedTrackInfo, ScannedAudioTrack } from '../types
               artist: dt.artist,
               album: dt.album,
               duration_secs: dt.duration_secs ?? 0,
-              thumbnail_url: dt.cover_data_url || (dt.video_id ? `https://i.ytimg.com/vi/${dt.video_id}/mqdefault.jpg` : '')
+              thumbnail_url: dt.cover_data_url || (!dt.video_id.startsWith('local_') ? `https://i.ytimg.com/vi/${dt.video_id}/mqdefault.jpg` : '')
             }}
             <TrackRow
               track={trackObj}

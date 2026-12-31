@@ -142,9 +142,23 @@ export class SearchRanker {
 
     scoredTracks.sort((a, b) => b.score - a.score);
 
+    const recordings = new Map<string, number[]>();
     const unique = new Map<string, TrackInfo>();
     for (const { track } of scoredTracks) {
-      if (track.id && !unique.has(track.id)) unique.set(track.id, track);
+      if (!track.id || unique.has(track.id)) continue;
+      const artist = foldText(normalizeArtist(track.artist));
+      const title = foldText(normalizeTitle(track.title));
+      const raw = versionText(track.title);
+      const variant = versions.filter(v => raw.includes(' ' + v + ' ')).join(',');
+      const key = JSON.stringify([artist, title, variant]);
+      const duration = track.duration_secs;
+      if (artist && artist !== 'unknown artist' && title && duration > 0 && !track.id.startsWith('local_')) {
+        const lengths = recordings.get(key) ?? [];
+        if (lengths.some(n => Math.abs(n - duration) <= 2)) continue;
+        lengths.push(duration);
+        recordings.set(key, lengths);
+      }
+      unique.set(track.id, track);
     }
 
     // 3. Clean artists

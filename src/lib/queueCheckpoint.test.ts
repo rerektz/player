@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import type { TrackInfo } from '../types';
-import { queueWindow, restoreSelection, cloudWindow } from './queueCheckpoint';
+import { queueWindow, restoreSelection, cloudWindow, trackSlot, transferQueue, offlineSlot } from './queueCheckpoint';
 
 const track = (id: string) => ({ id, title: id, artist: 'Test' } as TrackInfo);
 const tracks = Array.from({ length: 1000 }, (_, i) => track(String(i)));
@@ -37,5 +37,34 @@ describe('playback checkpoints', () => {
   it('does not resume an unrelated entry from a truncated legacy queue', () => {
     const result = restoreSelection({ currentTrack: tracks[499], tracks: tracks.slice(0,100), queueIndex: 99 }, null, allowed);
     expect(result.tracks[result.queueIndex].id).toBe('499');
+  });
+});
+
+describe('queue continuity', () => {
+  it('keeps the selected duplicate in a bounded remote queue', () => {
+    const list = tracks.slice();
+    list[783] = track('800');
+    list[795] = track('local_A');
+    expect(trackSlot(list, 800, '800')).toBe(800);
+    const result = transferQueue(list, 800, list[800])!;
+    expect(result.queue).toHaveLength(49);
+    expect(result.queue[result.queueIndex]).toBe(list[800]);
+    expect(result.queue.some(t => t.id.startsWith('local_'))).toBe(false);
+  });
+
+  it('handles truncated and incomplete lists from older clients', () => {
+    expect(transferQueue(tracks.slice(0, 50), 800, tracks[800])).toEqual({ queue: [tracks[800]], queueIndex: 0 });
+    expect(transferQueue([{ id: '1' } as TrackInfo], 0, tracks[1])?.queue).toEqual([tracks[1]]);
+    expect(transferQueue([], 0, track('local_x'))).toBeNull();
+  });
+
+  it('skips unavailable songs offline and wraps only when requested', () => {
+    const list = [track('local_a'), track('b'), track('c'), track('d')];
+    const saved = new Set(['c']);
+    expect(offlineSlot(list, 0, 1, false, saved)).toBe(2);
+    expect(offlineSlot(list, 2, 1, false, saved)).toBeNull();
+    expect(offlineSlot(list, 2, 1, true, saved)).toBe(0);
+    expect(offlineSlot(list, 2, -1, true, saved)).toBe(0);
+    expect(offlineSlot(tracks, 500, 1, true, saved)).toBeNull();
   });
 });

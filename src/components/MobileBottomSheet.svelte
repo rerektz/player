@@ -11,6 +11,8 @@
     inPlaylistId?: string | null;
     onPlayNext: (t: TrackInfo) => void;
     onAddToQueue: (t: TrackInfo) => void;
+    hidden: boolean;
+    onRecommendation: (track: TrackInfo) => void;
     onStartRadio: (t: TrackInfo) => void;
     onToggleLike: (t: TrackInfo) => void;
     onDownload: (t: TrackInfo) => void;
@@ -35,6 +37,8 @@
     inPlaylistId = null,
     onPlayNext,
     onAddToQueue,
+    hidden,
+    onRecommendation,
     onStartRadio,
     onToggleLike,
     onDownload,
@@ -245,6 +249,11 @@
       <Icon name="radio" size={20} class="text-white/75 shrink-0" />
       <span>Start Track Radio (Infinite Mix)</span>
     </button>
+  <button type="button" onclick={() => { onRecommendation(track); onClose(); }}
+    class="flex w-full items-center gap-3 rounded-xl px-3 py-3 text-left hover:bg-white/[0.08] text-white/90">
+    <span class="text-lg leading-none text-white/65" aria-hidden="true">{hidden ? '＋' : '−'}</span>
+    {hidden ? 'Izinkan rekomendasi' : 'Jangan rekomendasikan'}
+  </button>
 
     <!-- Handoff: Continue on Another Device -->
     <button

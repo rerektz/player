@@ -3,50 +3,30 @@
   import { onMount, tick } from 'svelte';
   import { invoke } from '@tauri-apps/api/core';
   import { getVersion } from '@tauri-apps/api/app';
-  import { checkForUpdates, type UpdateInfo } from '../lib/updater';
+  import type { UpdateInfo } from '../lib/updater';
   import type { AppSettings, DownloadStats } from '../types';
-  import { resolveStreamingQuality, isCellularNetwork } from '../lib/networkQuality';
+  import { isCellularNetwork } from '../lib/networkQuality';
   import { pickFolderUniversal } from '../utils/audioInfo';
   import { errorMessage } from '../lib/errors';
   import ConfirmDialog from './ConfirmDialog.svelte';
   import Icon from './Icon.svelte';
   import { accents, resolveAccent } from '../colorExtractor';
 
-  let appVersion = $state('0.6.11');
-  let checkingUpdate = $state(false);
-  let foundUpdate = $state<UpdateInfo | null>(null);
-  let updateStatus = $state('');
-
+  let appVersion = $state('0.6.12');
   $effect(() => {
     getVersion().then((v) => { if (v) appVersion = v; }).catch(() => {});
   });
 
-  async function handleManualUpdateCheck() {
-    if (checkingUpdate) return;
-    checkingUpdate = true;
-    updateStatus = '';
-    try {
-      const u = await checkForUpdates(true);
-      if (u) {
-        foundUpdate = u;
-        updateStatus = `Update v${u.version} tersedia`;
-        onShowToast(`Update v${u.version} tersedia`);
-      } else {
-        foundUpdate = null;
-        updateStatus = 'Sudah versi terbaru';
-        onShowToast('Sudah versi terbaru');
-      }
-    } catch {
-      updateStatus = 'Gagal cek update';
-      onShowToast('Gagal cek update');
-    } finally {
-      checkingUpdate = false;
-    }
-  }
-  
   interface Props {
+    checkingUpdate: boolean;
+    updateBusy: boolean;
+    updateStatus: string;
+    foundUpdate: UpdateInfo | null;
+    onCheckUpdate: () => void;
+    onApplyUpdate: () => void;
     settings: AppSettings;
-    onUpdateSettings: (s: AppSettings) => void;
+    onUpdateSettings: (s: AppSettings) => Promise<void>;
+    flushSettings: () => Promise<void>;
     onClose: () => void;
     onOpenDownloadsManager: () => void;
     onShowToast: (msg: string) => void;
@@ -64,7 +44,9 @@
 
   let {
     settings,
+    checkingUpdate, updateBusy, updateStatus, foundUpdate, onCheckUpdate, onApplyUpdate,
     onUpdateSettings,
+    flushSettings,
     onClose,
     onOpenDownloadsManager,
     onShowToast,
@@ -244,6 +226,7 @@
     try {
       const effective = await invoke<string>('set_download_dir', { path: targetDir });
       currentSettings.custom_download_dir = targetDir ? targetDir : null;
+      await save();
       customDirInput = effective;
       downloadStats.download_dir = effective;
       onShowToast(targetDir ? `Download location set: ${effective}` : 'Download location reset to default');
@@ -264,27 +247,13 @@
     }
   }
 
-  let pendingSave = Promise.resolve();
   async function save() {
     currentSettings.crossfade_seconds = Number(currentSettings.crossfade_seconds) || 0;
     currentSettings.prefetch_seconds = Number(currentSettings.prefetch_seconds) || 15;
     currentSettings.max_cache_mb = Number(currentSettings.max_cache_mb) || 1024;
     currentSettings.ui_scale = Number(currentSettings.ui_scale) || 100;
     const snapshot = $state.snapshot(currentSettings);
-    const syncAudio = settings.streaming_quality !== snapshot.streaming_quality
-      || settings.mobile_streaming_quality !== snapshot.mobile_streaming_quality
-      || settings.prefetch_next !== snapshot.prefetch_next;
-    onUpdateSettings(snapshot);
-    pendingSave = pendingSave.then(async () => {
-      await invoke('update_app_settings', { settings: snapshot });
-      if (syncAudio) {
-        await invoke('sync_player_settings', {
-          audioQuality: resolveStreamingQuality(snapshot.streaming_quality, snapshot.mobile_streaming_quality || 'medium'),
-          autoPrefetch: snapshot.prefetch_next
-        });
-      }
-    }).catch(e => onShowToast(errorMessage(e, 'saving settings')));
-    await pendingSave;
+    await onUpdateSettings(snapshot);
   }
 
   async function handleClearStreamCache() {
@@ -328,7 +297,7 @@
 
   async function handleExportBackup() {
     try {
-      await pendingSave;
+      await flushSettings();
       const json = packBackup(await invoke<string>('export_backup_json'));
       const blob = new Blob([json], { type: 'application/json' });
       const url = URL.createObjectURL(blob);
@@ -353,7 +322,7 @@
       if (!window.confirm('Replace your current library and restore saved preferences?')) return;
       try {
         if (file.size > 32000000) throw Error('Backup too large');
-        await pendingSave;
+        await flushSettings();
         await restoreBackup(await file.text(), jsonStr => invoke('import_backup_json', { jsonStr }));
         onShowToast('Library imported! Reloading...');
         setTimeout(() => window.location.reload(), 1200);
@@ -373,7 +342,9 @@
   tabindex="-1"
   onclick={(e) => { if (e.target === e.currentTarget) onClose(); }}
   onkeydown={(e) => {
-    if (e.key === 'Escape') {
+    if (e.key === 'Escape' && !e.isComposing && !e.repeat) {
+      e.preventDefault();
+      e.stopPropagation();
       if (mobileSubPage) {
         mobileSubPage = null;
       } else {
@@ -566,6 +537,7 @@
                       maxlength={32}
                       placeholder="Enter your name..."
                       onkeydown={(e) => {
+                        if (e.isComposing || e.repeat) return;
                         if (e.key === 'Enter') saveDisplayName();
                         else if (e.key === 'Escape') { e.stopPropagation(); editingName = false; }
                       }}
@@ -1380,16 +1352,17 @@
                   {#if foundUpdate}
                     <button
                       type="button"
-                      onclick={() => foundUpdate?.apply().catch(() => onShowToast('Gagal membuka tautan update'))}
+                      disabled={updateBusy}
+                      onclick={onApplyUpdate}
                       class="rm-btn-primary px-4 py-2 rounded-full text-xs font-semibold cursor-pointer"
                     >
-                      Unduh &amp; Update v{foundUpdate.version}
+                      {updateBusy ? 'Memproses…' : foundUpdate.installed?.() ? 'Buka ulang' : 'Unduh & Update v' + foundUpdate.version}
                     </button>
                   {:else}
                     <button
                       type="button"
                       disabled={checkingUpdate}
-                      onclick={handleManualUpdateCheck}
+                      onclick={onCheckUpdate}
                       class="rm-btn-secondary px-4 py-2 rounded-full text-xs font-semibold cursor-pointer disabled:opacity-60"
                     >
                       {checkingUpdate ? 'Memeriksa…' : 'Cek Update'}

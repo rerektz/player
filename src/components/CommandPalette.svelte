@@ -111,14 +111,18 @@
   }
 
   function handleKey(e: KeyboardEvent) {
-    if (!open) return;
+    if (!open || e.isComposing || e.metaKey || e.ctrlKey || e.altKey) return;
+    if (e.repeat && (e.key === 'Enter' || e.key === 'Escape')) {
+      e.preventDefault();
+      return;
+    }
     if (e.key === 'ArrowDown') {
       e.preventDefault();
       selectedIndex = items.length > 0 ? (selectedIndex + 1) % items.length : 0;
     } else if (e.key === 'ArrowUp') {
       e.preventDefault();
       selectedIndex = items.length > 0 ? (selectedIndex - 1 + items.length) % items.length : 0;
-    } else if (e.key === 'Enter' && items[selectedIndex]) {
+    } else if (e.key === 'Enter' && e.target === inputEl && items[selectedIndex]) {
       e.preventDefault();
       runItem(items[selectedIndex]);
     } else if (e.key === 'Escape') {

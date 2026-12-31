@@ -225,7 +225,7 @@
        {:else}
         <div class="divide-y divide-white/[0.06]">
         {#each filtered as dt (dt.video_id)}
-          {@const coverSrc = dt.cover_data_url || (dt.video_id ? `https://i.ytimg.com/vi/${dt.video_id}/mqdefault.jpg` : '')}
+          {@const coverSrc = dt.cover_data_url || (!dt.video_id.startsWith('local_') ? `https://i.ytimg.com/vi/${dt.video_id}/mqdefault.jpg` : '')}
           <div class="flex items-center justify-between py-2.5 px-1.5 rounded-xl hover:bg-white/[0.05] active:bg-white/10 transition-[background-color,color,transform,opacity,width,height] group">
             <div
               role="button"
@@ -270,7 +270,7 @@
             </div>
 
             <div class="flex items-center gap-1.5 shrink-0">
-              {#if onDeleteDownloadedTrack}
+              {#if onDeleteDownloadedTrack && !dt.video_id.startsWith('local_')}
                 <button
                   type="button"
                   onclick={() => onDeleteDownloadedTrack(dt.video_id)}

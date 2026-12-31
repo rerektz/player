@@ -22,8 +22,8 @@ android {
         applicationId = "com.rmusic.stream"
         minSdk = 26
         targetSdk = 37
-        versionCode = 6042
-        versionName = "0.6.11"
+        versionCode = 6043
+        versionName = "0.6.12"
     }
 
     signingConfigs {
@@ -32,7 +32,7 @@ android {
                 val f = file("keystore.properties")
                 if (f.exists()) f.inputStream().use { load(it) }
             }
-            val ksFile = file(ksProps.getProperty("storeFile", "rmusic-release.jks"))
+            val ksFile = file(System.getenv("RMUSIC_RELEASE_KEYSTORE") ?: ksProps.getProperty("storeFile", "rmusic-release.jks"))
             val ksPass = ksProps.getProperty("storePassword") ?: System.getenv("RMUSIC_KEYSTORE_PASSWORD")
             val kAlias = ksProps.getProperty("keyAlias") ?: System.getenv("RMUSIC_KEY_ALIAS")
             val kPass = ksProps.getProperty("keyPassword") ?: System.getenv("RMUSIC_KEY_PASSWORD") ?: ksPass
@@ -60,7 +60,11 @@ android {
         }
         getByName("release") {
             val relConfig = signingConfigs.findByName("release")
-            signingConfig = if (relConfig?.storeFile?.exists() == true) relConfig else signingConfigs.getByName("debug")
+            val hasReleaseKey = relConfig?.storeFile?.isFile == true
+            check(hasReleaseKey || System.getenv("RMUSIC_RELEASE_KEYSTORE") == null) {
+                "Android release signing is configured but the keystore or credentials are missing."
+            }
+            signingConfig = if (hasReleaseKey) relConfig else signingConfigs.getByName("debug")
             isMinifyEnabled = false
             isShrinkResources = false
             proguardFiles(

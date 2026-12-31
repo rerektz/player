@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { isMac } from '../lib/desktopInput';
   import Icon from './Icon.svelte';
 
   interface Props {
@@ -71,11 +72,27 @@
     onWindowClose
   }: Props = $props();
 
+  function searchKeydown(e: KeyboardEvent) {
+    if (e.key !== 'Enter' || e.isComposing || e.repeat || e.metaKey || e.ctrlKey || e.altKey) return;
+    e.preventDefault();
+    onExecuteSearch();
+  }
+
   let showProfileMenu = $state(false);
   let displayInitial = $derived(
     (userDisplayName?.trim() || ytAccountInfo?.name?.trim() || '')[0]?.toUpperCase() || ''
   );
 </script>
+
+<svelte:window
+  onresize={() => { if (window.innerWidth < 768) showProfileMenu = false; }}
+  onkeydown={(e) => {
+    if (showProfileMenu && e.key === 'Escape' && !e.repeat && !e.isComposing) {
+      e.preventDefault();
+      showProfileMenu = false;
+    }
+  }}
+/>
 
 <header data-tauri-drag-region class="flex min-h-12 md:h-12 shrink-0 items-center justify-between px-4 md:px-5 border-b transition-colors duration-200 {isScrolled ? 'bc-glass md:bg-abyss/70 md:backdrop-blur-2xl border-white/[0.06]' : 'bg-transparent border-transparent md:backdrop-blur-none'} relative z-50 gap-3 select-none pt-[calc(var(--safe-top,0px)+0.5rem)] pb-2 md:pt-0 md:pb-0" aria-label="App header">
   {#snippet avatarContent(iconSize: number)}
@@ -154,7 +171,7 @@
             data-mobile-search
             bind:value={searchQuery}
             oninput={onSearchInput}
-            onkeydown={(e) => e.key === 'Enter' && onExecuteSearch()}
+            onkeydown={searchKeydown}
             placeholder="Songs, artists, albums or recent lyrics"
             class="w-full h-10 rounded-full bg-white/[0.07] ring-1 ring-inset ring-white/[0.1] pl-10 pr-9 text-sm text-white placeholder-muted-fg outline-none focus:ring-white/25"
           />
@@ -270,16 +287,17 @@
       </button>
       <input
         type="text"
+        data-desktop-search
         bind:value={searchQuery}
         oninput={onSearchInput}
         onclick={(e) => e.stopPropagation()}
         onfocus={() => { if (activeNav !== 'search') onNavigateTo('search'); }}
-        onkeydown={(e) => e.key === 'Enter' && onExecuteSearch()}
+        onkeydown={searchKeydown}
         placeholder="Songs, artists or recent lyrics"
         class="w-full bg-transparent text-[13px] text-white placeholder-muted-fg outline-none font-normal"
       />
       {#if !searchQuery}
-        <span class="hidden lg:inline-flex items-center text-[10px] font-mono text-muted-fg/80 bg-white/[0.06] px-1.5 py-0.5 rounded-md border border-white/[0.07] shrink-0 pointer-events-none">Ctrl K</span>
+        <span class="hidden lg:inline-flex items-center text-[10px] font-mono text-muted-fg/80 bg-white/[0.06] px-1.5 py-0.5 rounded-md border border-white/[0.07] shrink-0 pointer-events-none">{isMac ? '⌘ K' : 'Ctrl K'}</span>
       {/if}
       {#if searchQuery}
         <button
@@ -317,6 +335,7 @@
       <button
         type="button"
         onclick={(e) => { e.stopPropagation(); showProfileMenu = !showProfileMenu; }}
+        aria-expanded={showProfileMenu}
         class="h-8 w-8 rounded-full overflow-hidden {isYtLoggedIn || displayInitial ? 'ring-1 ring-white/25 bg-white/[0.08]' : 'bg-white/[0.07] hover:bg-white/[0.12] text-white/75 hover:text-white'} flex items-center justify-center active:scale-95 transition-[background-color,color,transform,opacity,width,height]"
         title={isYtLoggedIn ? (ytAccountInfo?.name ? `@${ytAccountInfo.name} (Cloud Sync)` : 'Akun RMusic Cloud') : (userDisplayName || 'Masuk ke RMusic Cloud')}
       >
@@ -332,7 +351,7 @@
           aria-label="Close profile menu"
         ></button>
 
-        <div class="absolute right-0 top-full mt-2 w-64 rounded-2xl popup-shell p-2.5 z-50 animate-fade-in select-none">
+        <div data-input-overlay class="absolute right-0 top-full mt-2 w-64 rounded-2xl popup-shell p-2.5 z-50 animate-fade-in select-none">
           <!-- User / Cloud Status Card -->
           <div class="p-3 rounded-xl bg-white/[0.04] mb-2">
             <div class="flex items-center gap-3">

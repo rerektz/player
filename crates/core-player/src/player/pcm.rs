@@ -43,6 +43,7 @@ pub(super) struct Pcm {
 }
 
 impl Pcm {
+    #[cfg(test)]
     pub fn start(
         input: impl Source + Send + 'static,
         buffer: ProgressiveStreamBuffer,

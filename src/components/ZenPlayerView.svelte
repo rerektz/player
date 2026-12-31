@@ -1,4 +1,7 @@
 <script lang="ts">
+  import { createLyricFollow } from '../lib/lyricFollow.svelte';
+  import { seekShortcut, volumeWheel } from '../lib/desktopInput';
+  const volumeDelta = volumeWheel();
   import TimedLyric from "./TimedLyric.svelte";
   import PlayerCover from './PlayerCover.svelte';
   import ReserveIcon from "./ReserveIcon.svelte";
@@ -27,6 +30,7 @@
   } from '../lib/lyricsTranslate';
 
   interface Props {
+    keyboardEnabled?: boolean;
     currentTrack: TrackInfo;
     currentStream?: ResolvedStream | null;
     isPlaying: boolean;
@@ -54,6 +58,7 @@
   }
 
   let {
+    keyboardEnabled = true,
     currentTrack,
     currentStream = null,
     isPlaying,
@@ -86,8 +91,6 @@
   let isDraggingScrubber = $state(false);
   let dragSeekValue = $state(0);
   let lyricsContainerEl = $state<HTMLElement | null>(null);
-  let userScrollingLyrics = $state(false);
-  let userScrollTimeout: any = null;
   let lyricsOffset = $state(0);
   let showTranslation = $state(isTranslationEnabled());
   let translationLang = $state<TranslationLang>(getTranslationLang());
@@ -196,14 +199,6 @@
     resetHideTimer();
   }
 
-  function handleLyricsUserScroll() {
-    userScrollingLyrics = true;
-    clearTimeout(userScrollTimeout);
-    userScrollTimeout = setTimeout(() => {
-      userScrollingLyrics = false;
-    }, 4500);
-  }
-
   function formatTime(seconds: number): string {
     if (!seconds || isNaN(seconds) || seconds < 0) return '0:00';
     const m = Math.floor(seconds / 60);
@@ -217,37 +212,9 @@
     }
   }
 
-  function scrollLyricToCenter(idx: number, smooth: boolean) {
-    if (!lyricsContainerEl || idx < 0) return;
-    const activeEl = lyricsContainerEl.children[idx] as HTMLElement | undefined;
-    if (!activeEl) return;
-    const targetTop = activeEl.offsetTop - lyricsContainerEl.clientHeight / 2 + activeEl.clientHeight / 2;
-    lyricsContainerEl.scrollTo({
-      top: Math.max(0, targetTop),
-      behavior: smooth ? 'smooth' : 'auto'
-    });
-  }
-
-  // Active lyric index (binary search; position is frame-interpolated)
   let activeLyricIndex = $derived(findActiveLyricIndex(lyrics?.lines || [], lyricPos, lyricsOffset));
 
-  // Auto-center inside the lyrics container without scrolling outer viewport.
-  let lastScrolledLyricIndex = -1;
-  $effect(() => {
-    const idx = activeLyricIndex;
-    if (idx >= 0 && lyricsContainerEl && !userScrollingLyrics && idx !== lastScrolledLyricIndex) {
-      const smooth = lastScrolledLyricIndex >= 0;
-      lastScrolledLyricIndex = idx;
-      scrollLyricToCenter(idx, smooth);
-    }
-  });
-
-  // Reset scroll guard when the track changes (new lyric set).
-  $effect(() => {
-    void lyrics;
-    lastScrolledLyricIndex = -1;
-    zenTranslations = [];
-  });
+  const follow = createLyricFollow(() => lyricsContainerEl, () => lyrics?.lines, () => activeLyricIndex);
 
   onMount(() => {
     resetHideTimer();
@@ -255,7 +222,6 @@
 
   onDestroy(() => {
     clearTimeout(hideTimer);
-    clearTimeout(userScrollTimeout);
   });
 
   let isClosing = $state(false);
@@ -277,23 +243,14 @@
 <svelte:window
   onmousemove={handleMouseMove}
   onkeydown={(e) => {
+    if (!keyboardEnabled || e.repeat || e.defaultPrevented || e.isComposing || e.metaKey || e.altKey || e.ctrlKey) return;
+    if (showZenMenu) {
+      if (e.key === 'Escape') showZenMenu = false;
+      return;
+    }
+    if (e.key !== 'Escape' && (e.target as Element)?.closest?.('input,textarea,select,[contenteditable],[role="dialog"]')) return;
     if (e.key === 'Escape' || e.key === 'f' || e.key === 'F') {
       requestClose();
-    } else if (e.code === 'Space') {
-      e.preventDefault();
-      onTogglePlay();
-    } else if (e.code === 'ArrowLeft') {
-      e.preventDefault();
-      onSeek(Math.max(0, positionSecs - 5));
-    } else if (e.code === 'ArrowRight') {
-      e.preventDefault();
-      onSeek(Math.min(durationSecs, positionSecs + 5));
-    } else if (e.code === 'ArrowUp' && onVolumeChange) {
-      e.preventDefault();
-      onVolumeChange({ target: { value: Math.min(1, volume + 0.05) } } as any);
-    } else if (e.code === 'ArrowDown' && onVolumeChange) {
-      e.preventDefault();
-      onVolumeChange({ target: { value: Math.max(0, volume - 0.05) } } as any);
     } else if (e.key === '[' || e.key === '-') {
       cycleScale(-1);
     } else if (e.key === ']' || e.key === '=' || e.key === '+') {
@@ -381,11 +338,12 @@
         ></button>
 
         <div
+          data-input-overlay
           role="menu"
           tabindex="-1"
           class="absolute right-11 top-11 w-64 rounded-2xl bg-[#1c1c21]/92 backdrop-blur-2xl ring-1 ring-white/[0.1] p-2.5 shadow-2xl z-50 space-y-2.5 text-xs text-white animate-menu-open"
           onclick={(e) => e.stopPropagation()}
-          onkeydown={(e) => { if (e.key === 'Escape') { e.stopPropagation(); showZenMenu = false; } }}
+          onkeydown={(e) => { if (!e.isComposing && !e.repeat && e.key === 'Escape') { e.stopPropagation(); showZenMenu = false; } }}
         >
           <!-- Size S / M / L -->
           <div class="flex items-center justify-between px-1.5">
@@ -526,62 +484,66 @@
       {#if lyrics && lyrics.lines && lyrics.lines.length > 0}
         <div
           bind:this={lyricsContainerEl}
-          onwheel={handleLyricsUserScroll}
-          ontouchstart={handleLyricsUserScroll}
-          class="relative flex-1 overflow-y-auto no-scrollbar py-[32vh] px-4 text-center lg:text-left mask-fade {
-            zenScale === 'compact'
-              ? 'space-y-4 sm:space-y-5'
-              : zenScale === 'normal'
-                ? 'space-y-5 sm:space-y-6'
-                : 'space-y-6 sm:space-y-7'
-          }"
+          class="relative flex-1 min-h-0 overflow-y-auto overscroll-contain no-scrollbar [overflow-anchor:none] px-4 text-center lg:text-left mask-fade"
         >
-          {#each lyrics.lines as line, idx}
-            {@const isActive = idx === activeLyricIndex}
-            {@const distance = Math.abs(idx - activeLyricIndex)}
-            <button
-              type="button"
-              onclick={() => onSeek(line.start_secs ?? line.start_time ?? 0)}
-              class="w-full text-left transition-[color,opacity] duration-150 block focus:outline-none rounded-xl px-2 py-0.5 -mx-2 hover:bg-white/[0.04] {
-                isActive
-                  ? isFocusMode
-                    ? 'text-white text-3xl sm:text-4xl xl:text-5xl font-black scale-105 origin-left'
-                    : zenScale === 'compact'
-                      ? 'text-white text-xl sm:text-2xl xl:text-3xl font-extrabold scale-100 origin-left'
-                      : zenScale === 'normal'
-                        ? 'text-white text-2xl sm:text-3xl xl:text-4xl font-extrabold scale-100 origin-left'
-                        : 'text-white text-3xl sm:text-4xl xl:text-5xl font-black scale-100 origin-left'
-                  : isFocusMode
-                    ? 'text-white/20 text-base sm:text-lg xl:text-xl font-medium pointer-events-none'
-                    : distance === 1
-                      ? zenScale === 'compact'
-                        ? 'text-white/55 text-sm sm:text-base xl:text-lg font-semibold hover:text-white/85'
-                        : zenScale === 'normal'
-                          ? 'text-white/55 text-base sm:text-lg xl:text-xl font-bold hover:text-white/85'
-                          : 'text-white/55 text-xl sm:text-2xl xl:text-3xl font-bold hover:text-white/85'
+          <div data-lyric-rows class="[overflow-wrap:anywhere] {
+              zenScale === 'compact'
+                ? 'space-y-4 sm:space-y-5'
+                : zenScale === 'normal'
+                  ? 'space-y-5 sm:space-y-6'
+                  : 'space-y-6 sm:space-y-7'
+            }"
+          >
+            {#each lyrics.lines as line, idx}
+              {@const isActive = idx === activeLyricIndex}
+              {@const distance = Math.abs(idx - activeLyricIndex)}
+              <button
+                type="button"
+                data-lyric-idx={idx}
+                aria-current={isActive ? "true" : undefined}
+                onclick={() => follow.seek(line, lyricsOffset, onSeek)}
+                class="w-full text-left transition-[color,opacity] duration-150 block focus:outline-none rounded-xl px-2 py-0.5 -mx-2 hover:bg-white/[0.04] {
+                  isActive
+                    ? isFocusMode
+                      ? 'text-white text-3xl sm:text-4xl xl:text-5xl font-black'
                       : zenScale === 'compact'
-                        ? 'text-white/30 text-xs sm:text-sm xl:text-base font-medium hover:text-white/65'
+                        ? 'text-white text-xl sm:text-2xl xl:text-3xl font-extrabold scale-100 origin-left'
                         : zenScale === 'normal'
-                          ? 'text-white/30 text-sm sm:text-base xl:text-lg font-semibold hover:text-white/65'
-                          : 'text-white/30 text-lg sm:text-xl xl:text-2xl font-semibold hover:text-white/65'
-              }"
-            >
-              <div><TimedLyric {line} position={idx === activeLyricIndex ? lyricPos + lyricsOffset : null} /></div>
-              {#if showTranslation && zenTranslations[idx] && zenTranslations[idx].trim().toLowerCase() !== line.text.trim().toLowerCase()}
-                <div class="mt-1 text-sm sm:text-base font-medium leading-snug {isActive ? 'text-white/75' : 'text-white/45'}">
-                  {zenTranslations[idx]}
-                </div>
-              {/if}
-              {#if romanLines[idx] && romanLines[idx] !== line.text}
-                <div class="mt-0.5 text-xs sm:text-sm font-medium leading-snug {isActive ? 'text-white/60' : 'text-white/35'}">
-                  {romanLines[idx]}
-                </div>
-              {/if}
-            </button>
-          {/each}
+                          ? 'text-white text-2xl sm:text-3xl xl:text-4xl font-extrabold scale-100 origin-left'
+                          : 'text-white text-3xl sm:text-4xl xl:text-5xl font-black scale-100 origin-left'
+                    : isFocusMode
+                      ? 'text-white/20 text-base sm:text-lg xl:text-xl font-medium pointer-events-none'
+                      : distance === 1
+                        ? zenScale === 'compact'
+                          ? 'text-white/55 text-sm sm:text-base xl:text-lg font-semibold hover:text-white/85'
+                          : zenScale === 'normal'
+                            ? 'text-white/55 text-base sm:text-lg xl:text-xl font-bold hover:text-white/85'
+                            : 'text-white/55 text-xl sm:text-2xl xl:text-3xl font-bold hover:text-white/85'
+                        : zenScale === 'compact'
+                          ? 'text-white/30 text-xs sm:text-sm xl:text-base font-medium hover:text-white/65'
+                          : zenScale === 'normal'
+                            ? 'text-white/30 text-sm sm:text-base xl:text-lg font-semibold hover:text-white/65'
+                            : 'text-white/30 text-lg sm:text-xl xl:text-2xl font-semibold hover:text-white/65'
+                }"
+              >
+                <div><TimedLyric {line} position={idx === activeLyricIndex ? lyricPos + lyricsOffset : null} /></div>
+                {#if showTranslation && zenTranslations[idx] && zenTranslations[idx].trim().toLowerCase() !== line.text.trim().toLowerCase()}
+                  <div class="mt-1 text-sm sm:text-base font-medium leading-snug {isActive ? 'text-white/75' : 'text-white/45'}">
+                    {zenTranslations[idx]}
+                  </div>
+                {/if}
+                {#if romanLines[idx] && romanLines[idx] !== line.text}
+                  <div class="mt-0.5 text-xs sm:text-sm font-medium leading-snug {isActive ? 'text-white/60' : 'text-white/35'}">
+                    {romanLines[idx]}
+                  </div>
+                {/if}
+              </button>
+            {/each}
+          </div>
         </div>
       {:else if lyrics && lyrics.plain_lyrics}
         <div
+          bind:this={lyricsContainerEl}
           class="flex-1 overflow-y-auto no-scrollbar py-20 px-6 text-center lg:text-left mask-fade space-y-3"
         >
           <p class="text-sm font-medium text-white/60 mb-2">Lirik</p>
@@ -615,13 +577,10 @@
       {/if}
 
       <!-- Re-sync indicator if user scrolled -->
-      {#if userScrollingLyrics && activeLyricIndex >= 0}
+      {#if follow.paused && activeLyricIndex >= 0}
         <button
           type="button"
-          onclick={() => {
-            userScrollingLyrics = false;
-            scrollLyricToCenter(activeLyricIndex, true);
-          }}
+          onclick={follow.resume}
           class="absolute bottom-4 right-4 z-20 px-3.5 py-1.5 rounded-full bg-white/20 hover:bg-white/30 border border-white/20 backdrop-blur-xl text-xs font-semibold text-white flex items-center gap-1.5 shadow-xl transition-[background-color,color,transform,opacity,width,height]"
         >
           <Icon name="chevron-down" size={14} />
@@ -637,15 +596,24 @@
       <!-- Scrubbing Bar -->
       <div class="flex items-center gap-3">
         <span class="text-xs font-mono text-white/60 w-10 text-right">{formatTime(displayProgress)}</span>
-        <div class="relative flex-1 h-2 bg-white/10 rounded-full cursor-pointer flex items-center group">
+        <div class="relative flex-1 h-2 bg-white/10 rounded-full cursor-pointer flex items-center group focus-within:ring-2 focus-within:ring-white/60">
           <input
             type="range"
             min="0"
             max={durationSecs || 100}
             step="0.5"
+            aria-label="Seek track position"
+            disabled={!(durationSecs > 0)}
+            onkeydown={(e) => {
+              const next = seekShortcut(e, positionSecs, durationSecs);
+              if (next === undefined) return;
+              e.preventDefault();
+              onSeek(next);
+            }}
             value={displayProgress}
             onpointerdown={() => { isDraggingScrubber = true; dragSeekValue = positionSecs; }}
-            onpointerup={() => { isDraggingScrubber = false; onSeek(dragSeekValue); }}
+            onpointerup={() => { isDraggingScrubber = false; }}
+            onpointercancel={() => { isDraggingScrubber = false; }}
             oninput={(e) => { dragSeekValue = parseFloat((e.target as HTMLInputElement).value); }}
             onchange={(e) => { isDraggingScrubber = false; onSeek(parseFloat((e.target as HTMLInputElement).value)); }}
             class="absolute inset-0 w-full h-full opacity-0 cursor-pointer z-20"
@@ -690,16 +658,13 @@
           <button
             type="button"
             onclick={onTogglePlay}
-            disabled={isBuffering && !reservePercent}
             class="rm-btn-play h-13 w-13 rounded-full flex items-center justify-center cursor-pointer"
-            title={isBuffering ? (reservePercent ? 'Putar sekarang' : 'Memuat audio') : 'Play / Pause (Space)'}
-            aria-label={isBuffering ? (reservePercent ? 'Putar sekarang' : 'Memuat audio') : isPlaying ? 'Pause' : 'Play'}
+            title={isBuffering ? (reservePercent ? 'Putar sekarang' : 'Jeda pemuatan audio') : 'Play / Pause (Space)'}
+            aria-label={isBuffering ? (reservePercent ? 'Putar sekarang' : 'Jeda pemuatan audio') : isPlaying ? 'Pause' : 'Play'}
           >
             {#if isBuffering && reservePercent}
               <ReserveIcon percent={reservePercent} size={21} />
-            {:else if isBuffering}
-              <div class="h-5 w-5 rounded-full border-2 border-black/25 border-t-black animate-spin"></div>
-            {:else if isPlaying}
+            {:else if isBuffering || isPlaying}
               <Icon name="pause" size={22} class="text-current" />
             {:else}
               <Icon name="play" size={22} class="text-current" />
@@ -760,8 +725,9 @@
             <div
               class="hidden sm:flex items-center gap-1.5 ml-2 group"
               onwheel={(e) => {
+                const delta = volumeDelta(e);
+                if (!delta) return;
                 e.preventDefault();
-                const delta = e.deltaY < 0 ? 0.05 : -0.05;
                 const newVol = Math.max(0, Math.min(1, volume + delta));
                 onVolumeChange({ target: { value: newVol } } as any);
               }}

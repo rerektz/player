@@ -14,6 +14,8 @@
     isCustomPlaylist?: boolean;
     onPlayNext: (t: TrackInfo) => void;
     onAddToQueue: (t: TrackInfo) => void;
+    hidden: boolean;
+    onRecommendation: (track: TrackInfo) => void;
     onStartRadio: (t: TrackInfo) => void;
     onToggleLike: (t: TrackInfo) => void;
     onDownload: (t: TrackInfo) => void;
@@ -39,6 +41,8 @@
     isCustomPlaylist = false,
     onPlayNext,
     onAddToQueue,
+    hidden,
+    onRecommendation,
     onStartRadio,
     onToggleLike,
     onDownload,
@@ -73,7 +77,7 @@
   );
   let clampedY = $derived(
     typeof window !== 'undefined'
-      ? Math.max(12, Math.min(y, window.innerHeight - 440))
+      ? Math.max(12, Math.min(y, window.innerHeight - 510))
       : y
   );
   let submenuOnLeft = $derived(
@@ -86,7 +90,7 @@
 <!-- svelte-ignore a11y_click_events_have_key_events -->
 <!-- svelte-ignore a11y_no_static_element_interactions -->
 <div
-  class="fixed z-[70] min-w-[224px] rounded-2xl popup-shell p-1.5 text-xs text-white/90 select-none animate-menu-open"
+  class="fixed z-[70] min-w-[224px] max-w-[min(290px,94vw)] max-h-[calc(100dvh-24px)] [@media(max-height:530px)]:overflow-y-auto rounded-2xl popup-shell p-1.5 text-xs text-white/90 select-none animate-menu-open"
   style="left: {clampedX}px; top: {clampedY}px;"
   onclick={(e) => e.stopPropagation()}
 >
@@ -127,6 +131,11 @@
   >
     <Icon name="infinity" size={15} class="text-white/60 shrink-0" />
     <span>Start Track Radio</span>
+  </button>
+  <button type="button" onclick={() => { onRecommendation(track); onClose(); }}
+    class="flex w-full items-center gap-3 rounded-xl px-3 py-3 text-left hover:bg-white/[0.08] text-white/90">
+    <span class="text-lg leading-none text-white/65" aria-hidden="true">{hidden ? '＋' : '−'}</span>
+    {hidden ? 'Izinkan rekomendasi' : 'Jangan rekomendasikan'}
   </button>
 
   <button type="button" onclick={sendHandoff}

@@ -1,4 +1,6 @@
 <script lang="ts">
+  import { isMac, seekShortcut, volumeWheel } from '../lib/desktopInput';
+  const volumeDelta = volumeWheel();
   import PlayerCover from './PlayerCover.svelte';
   import ReserveIcon from "./ReserveIcon.svelte";
   import Icon from './Icon.svelte';
@@ -128,14 +130,28 @@
   }
 </script>
 
+<svelte:window
+  onresize={() => { if (window.innerWidth < 768) showMoreMenu = showDevicesMenu = false; }}
+  onkeydown={(e) => {
+    if ((showMoreMenu || showDevicesMenu) && e.key === 'Escape' && !e.repeat && !e.isComposing) {
+      e.preventDefault();
+      showMoreMenu = showDevicesMenu = false;
+    }
+  }}
+/>
+
 <footer
   class="hidden md:flex absolute bottom-3 left-1/2 -translate-x-1/2 w-[calc(100%-2.5rem)] max-w-[1000px] h-[72px] rounded-[18px] bc-glass-dock player-dock px-4 py-1.5 items-center justify-between gap-3.5 z-50 select-none"
+  data-trackpad-player
+  data-input-overlay={showMoreMenu || showDevicesMenu ? '' : undefined}
   onwheel={(e) => {
-    if ((e.target as HTMLElement).tagName !== 'INPUT') {
+    if (showMoreMenu || showDevicesMenu) return;
+    const target = e.target as Element;
+    if (!target.closest('[data-volume]') && (isMac || target.closest('input'))) return;
+    const delta = volumeDelta(e);
+    if (delta) {
       e.preventDefault();
-      const delta = e.deltaY < 0 ? 0.04 : -0.04;
-      const newVol = Math.max(0, Math.min(1, volume + delta));
-      onVolumeChange(newVol);
+      onVolumeChange(Math.max(0, Math.min(1, volume + delta)));
     }
   }}
 >
@@ -235,16 +251,13 @@
       <button
         type="button"
         onclick={onTogglePlay}
-        disabled={isBuffering && !reservePercent}
         class="rm-btn-play w-9 h-9 rounded-full flex items-center justify-center shrink-0 cursor-pointer"
-        title={isBuffering ? (reservePercent ? 'Putar sekarang' : 'Memuat audio') : isPlaying ? 'Pause' : 'Play'}
-        aria-label={isBuffering ? (reservePercent ? 'Putar sekarang' : 'Memuat audio') : isPlaying ? 'Pause' : 'Play'}
+        title={isBuffering ? (reservePercent ? 'Putar sekarang' : 'Jeda pemuatan audio') : isPlaying ? 'Pause' : 'Play'}
+        aria-label={isBuffering ? (reservePercent ? 'Putar sekarang' : 'Jeda pemuatan audio') : isPlaying ? 'Pause' : 'Play'}
       >
         {#if isBuffering && reservePercent}
           <ReserveIcon percent={reservePercent} size={15} />
-        {:else if isBuffering}
-          <div class="h-3.5 w-3.5 animate-spin rounded-full border-2 border-black/25 border-t-black"></div>
-        {:else if isPlaying}
+        {:else if isBuffering || isPlaying}
           <Icon name="pause" size={16} class="text-current" />
         {:else}
           <Icon name="play" size={16} class="text-current" />
@@ -282,23 +295,14 @@
     <div class="w-full flex items-center gap-2">
       <span class="text-[11px] font-medium tabular-nums text-white/75 w-8 text-right shrink-0 select-none">{formatTime(isScrubbing ? scrubPos : positionSecs)}</span>
       <div
-        class="relative flex-1 h-3 flex items-center group cursor-pointer"
+        class="relative flex-1 h-3 flex items-center group cursor-pointer rounded focus-within:ring-2 focus-within:ring-white/60"
         onmousemove={(e) => {
           const rect = e.currentTarget.getBoundingClientRect();
           seekHoverPct = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
           isHoveringSeek = true;
         }}
         onmouseleave={() => { isHoveringSeek = false; }}
-        role="slider"
-        aria-label="Seek track position"
-        aria-valuenow={isScrubbing ? scrubPos : positionSecs}
-        aria-valuemin={0}
-        aria-valuemax={durationSecs}
-        tabindex={0}
-        onkeydown={(e) => {
-          if (e.key === 'ArrowRight') onSeek(Math.min(durationSecs, positionSecs + 5));
-          else if (e.key === 'ArrowLeft') onSeek(Math.max(0, positionSecs - 5));
-        }}
+        role="presentation"
       >
         <!-- Floating Timestamp Tooltip Pill -->
         {#if isHoveringSeek && durationSecs > 0}
@@ -324,15 +328,21 @@
           min="0"
           max={durationSecs || 100}
           step="0.5"
+          aria-label="Seek track position"
+          disabled={!(durationSecs > 0)}
+          onkeydown={(e) => {
+            const next = seekShortcut(e, positionSecs, durationSecs);
+            if (next === undefined) return;
+            e.preventDefault();
+            onSeek(next);
+          }}
           value={isScrubbing ? scrubPos : positionSecs}
           onpointerdown={(e) => {
             isScrubbing = true;
             scrubPos = parseFloat((e.target as HTMLInputElement).value);
           }}
-          onpointerup={(e) => {
-            isScrubbing = false;
-            onSeek(parseFloat((e.target as HTMLInputElement).value));
-          }}
+          onpointerup={() => { isScrubbing = false; }}
+          onpointercancel={() => { isScrubbing = false; }}
           oninput={(e) => {
             isScrubbing = true;
             scrubPos = parseFloat((e.target as HTMLInputElement).value);
@@ -471,10 +481,11 @@
     <div class="relative">
       <button
         type="button"
-        onclick={(e) => { e.stopPropagation(); showMoreMenu = !showMoreMenu; }}
+        onclick={(e) => { e.stopPropagation(); showMoreMenu = !showMoreMenu; showDevicesMenu = false; }}
         class="p-1.5 rounded-lg transition-[background-color,color,transform] active:scale-90 relative {showMoreMenu ? 'text-white bg-white/[0.16]' : 'text-white/75 hover:text-white hover:bg-white/[0.08]'}"
         title="More Options (EQ, Sleep Timer, Download)"
         aria-label="More Options"
+        aria-expanded={showMoreMenu}
       >
         <Icon name="more-horizontal" size={15} />
         {#if sleepTimerMinutes}
@@ -559,12 +570,7 @@
     <!-- Volume Icon + Wider Slider (w-20) -->
     <div
       class="flex items-center gap-1.5 group ml-1"
-      onwheel={(e) => {
-        e.preventDefault();
-        const delta = e.deltaY < 0 ? 0.05 : -0.05;
-        const newVol = Math.max(0, Math.min(1, volume + delta));
-        onVolumeChange(newVol);
-      }}
+      data-volume
     >
       <button
         type="button"

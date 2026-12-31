@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { createLyricFollow } from '../lib/lyricFollow.svelte';
   import TimedLyric from "./TimedLyric.svelte";
   import type { LyricLine } from '../types';
   import { findActiveLyricIndex } from '../lib/lyricsTranslate';
@@ -32,51 +33,12 @@
   }: Props = $props();
 
   let containerEl: HTMLDivElement | undefined = $state();
-  let userScrolled = $state(false);
-  let resumeAutoScrollTimer: ReturnType<typeof setTimeout> | null = null;
-
-  function pauseAutoScroll() {
-    userScrolled = true;
-    if (resumeAutoScrollTimer) clearTimeout(resumeAutoScrollTimer);
-    resumeAutoScrollTimer = setTimeout(() => {
-      userScrolled = false;
-    }, 4000);
-  }
-
-  function resumeAutoScrollNow() {
-    if (resumeAutoScrollTimer) clearTimeout(resumeAutoScrollTimer);
-    userScrolled = false;
-    const activeNode = containerEl?.querySelector<HTMLElement>(`[data-lyric-idx="${activeIndex}"]`);
-    activeNode?.scrollIntoView({ behavior: 'auto', block: 'center' });
-  }
-
   let activeIndex = $derived.by(() => {
     if (!lines.length || !synced) return -1;
     return findActiveLyricIndex(lines, positionSecs, lyricsOffset);
   });
 
-  let lastScrolledIndex = -1;
-  $effect(() => {
-    // Only scroll when the active line actually changes.
-    const idx = activeIndex;
-    if (idx < 0 || idx === lastScrolledIndex || !containerEl || userScrolled) return;
-    lastScrolledIndex = idx;
-    const activeNode = containerEl.querySelector<HTMLElement>(`[data-lyric-idx="${idx}"]`);
-    activeNode?.scrollIntoView({ behavior: 'auto', block: 'center' });
-  });
-
-  // Reset auto-scroll guard when the lyric set changes (new array on track change).
-  $effect(() => {
-    void lines;
-    lastScrolledIndex = -1;
-    userScrolled = false;
-  });
-
-  $effect(() => {
-    return () => {
-      if (resumeAutoScrollTimer) clearTimeout(resumeAutoScrollTimer);
-    };
-  });
+  const follow = createLyricFollow(() => containerEl, () => loading ? undefined : lines, () => activeIndex);
 </script>
 
 <div class="relative h-full">
@@ -88,10 +50,10 @@
     </div>
   {/if}
 
-  {#if userScrolled && synced && lines.length > 0}
+  {#if follow.paused && synced && lines.length > 0}
     <button
       type="button"
-      onclick={resumeAutoScrollNow}
+      onclick={follow.resume}
       class="absolute bottom-4 right-4 z-20 rounded-full bg-obsidian/90 ring-1 ring-white/[0.12] px-3 py-1.5 text-xs font-semibold text-white hover:bg-white/15 active:scale-95 transition-colors"
     >
       Sync
@@ -102,9 +64,7 @@
     bind:this={containerEl}
     role="region"
     aria-label="Lyrics"
-    onwheel={pauseAutoScroll}
-    ontouchmove={pauseAutoScroll}
-    class="flex h-full flex-col overflow-y-auto px-6 py-10 no-scrollbar [mask-image:linear-gradient(to_bottom,transparent_0%,black_12%,black_88%,transparent_100%)]"
+    class="flex h-full flex-col overflow-y-auto px-6 {synced && lines.length && !loading ? '' : 'py-10'} no-scrollbar [overflow-anchor:none] overscroll-contain [mask-image:linear-gradient(to_bottom,transparent_0%,black_12%,black_88%,transparent_100%)]"
   >
     {#if loading}
       <div class="flex flex-1 flex-col justify-center gap-5 py-16">
@@ -132,14 +92,15 @@
         {/if}
       </div>
     {:else}
-      <div class="space-y-6 py-24 px-2">
+      <div data-lyric-rows class="shrink-0 space-y-6 px-2 [overflow-wrap:anywhere]">
         {#each lines as line, idx (idx)}
           {@const distance = Math.abs(idx - activeIndex)}
           {@const isCurrent = idx === activeIndex}
           <button
             type="button"
             data-lyric-idx={idx}
-            onclick={() => onSeek?.(line.start_secs)}
+            aria-current={isCurrent ? "true" : undefined}
+            onclick={() => follow.seek(line, lyricsOffset, onSeek)}
             class="lyric-line block w-full text-left text-2xl md:text-3xl font-bold tracking-tight ease-out origin-left {isCurrent
               ? 'lyric-active text-white'
               : distance === 1

@@ -154,6 +154,12 @@ impl MediaRequest<'_> {
         Ok((body, size))
     }
 
+    // Share a constrained link with the playing stream. Only fetch the
+    // initialization data for an optional quality switch.
+    pub async fn probe(&self) -> Result<(Bytes, Option<u64>, Option<reqwest::Response>)> {
+        self.receive(0, 4095, |_| {}, true).await
+    }
+
     pub async fn head(&self) -> Result<(Bytes, Option<u64>, Option<reqwest::Response>)> {
         self.receive(0, 32767, |_| {}, true).await
     }

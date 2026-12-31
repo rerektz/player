@@ -99,11 +99,37 @@ export class TasteProfileManager {
     this.data = this.load();
   }
 
-  reload() { this.data = this.load(); }
+  private readHidden() {
+    const ids = loadJSON<string[]>(accountKey('rmusic_hidden_tracks'));
+    return new Set(Array.isArray(ids) ? ids.filter(id => typeof id === 'string') : []);
+  }
+
+  private hidden = this.readHidden();
+  paused = false;
+
+  reload() {
+    this.data = this.load();
+    this.hidden = this.readHidden();
+    this.paused = false;
+  }
+
+  isHidden(id: string) { return this.hidden.has(id); }
+  get hiddenCount() { return this.hidden.size; }
+
+  setHidden(id: string, hidden: boolean) {
+    if (hidden) this.hidden.add(id);
+    else this.hidden.delete(id);
+    saveJSON(accountKey('rmusic_hidden_tracks'), [...this.hidden]);
+  }
+
+  resetHidden() {
+    this.hidden.clear();
+    saveJSON(accountKey('rmusic_hidden_tracks'), []);
+  }
 
   private load(): TasteProfileStore {
     const parsed = loadJSON<TasteProfileStore>(accountKey(STORAGE_KEY));
-    if (parsed && typeof parsed.tracks === 'object' && typeof parsed.artists === 'object') {
+    if (parsed?.tracks && parsed.artists && typeof parsed.tracks === 'object' && typeof parsed.artists === 'object') {
       // Drop stale entries (90 days) so the profile does not grow forever.
       const cutoff = Date.now() - 90 * 24 * 60 * 60 * 1000;
       for (const id of Object.keys(parsed.tracks)) {
@@ -141,7 +167,7 @@ export class TasteProfileManager {
     playedSeconds: number = 0,
     durationSeconds: number = 0
   ): void {
-    if (!track || !track.id) return;
+    if (this.paused || !track || !track.id) return;
     const now = Date.now();
     const timeBucket = getTimeOfDayBucket();
     const cleanArt = normalizeArtist(track.artist);
@@ -189,20 +215,28 @@ export class TasteProfileManager {
       this.data.artists[cleanArt.toLowerCase()] = a;
     }
 
+    // Apply decay before updating the timestamp. Otherwise one new play
+    // restores the entire historical score of an old favorite.
+    t.score = this.getDecayedScore(t.score, t.lastPlayed);
+    a.score = this.getDecayedScore(a.score, a.lastPlayed);
     t.lastPlayed = now;
     a.lastPlayed = now;
     let listened = false;
 
+    // Opening a track is not evidence that the listener changed their mind.
+    if (t.buriedUntil && t.buriedUntil <= now) {
+      t.consecutiveSkips = 0;
+      t.buriedUntil = undefined;
+    }
+    if (eventType === 'loop' || eventType.startsWith('explicit_')) {
+      t.buriedUntil = undefined;
+    }
     switch (eventType) {
       case 'play_start':
         t.score += 1;
         a.score += 1;
         t.playCount++;
         a.playCount++;
-        t.consecutiveSkips = 0;
-        if (t.buriedUntil && t.buriedUntil > now) {
-          t.buriedUntil = undefined;
-        }
         break;
 
       case 'skip_fast':
@@ -297,12 +331,20 @@ export class TasteProfileManager {
   }
 
   public isBuried(videoId: string): boolean {
+    if (this.isHidden(videoId)) return true;
     const t = this.data.tracks[videoId];
     if (!t) return false;
     // Once a bury window was set, its expiry must actually lift the bury;
     // consecutiveSkips alone kept the track buried forever.
     if (t.buriedUntil) return t.buriedUntil > Date.now();
     return t.consecutiveSkips >= 3;
+  }
+
+  public rewind(now = Date.now()) {
+    return Object.values(this.data.tracks)
+      .filter(t => !this.isBuried(t.videoId) && !t.videoId.startsWith('local_') &&
+        (t.completionCount > 0 || t.liked) && t.score > 0 && now - t.lastPlayed >= 14 * 86400000)
+      .sort((a, b) => b.score - a.score).slice(0, 10);
   }
 
   public getTrackAffinity(videoId: string): TrackAffinity | undefined {

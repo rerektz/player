@@ -181,16 +181,13 @@
       <button
         type="button"
         onclick={(e) => { e.stopPropagation(); onTogglePlay(); }}
-        disabled={isBuffering && !reservePercent}
         class="h-11 w-11 rounded-full text-white hover:bg-white/[0.08] active:bg-white/[0.14] flex items-center justify-center active:scale-90 transition-[background-color,transform]"
-        aria-label={isBuffering ? (reservePercent ? 'Putar sekarang' : 'Memuat audio') : isPlaying ? 'Pause' : 'Play'}
-        title={isBuffering && reservePercent ? 'Menyiapkan audio ' + reservePercent + '% · Putar sekarang' : isPlaying ? 'Pause' : 'Play'}
+        aria-label={isBuffering ? (reservePercent ? 'Putar sekarang' : 'Jeda pemuatan audio') : isPlaying ? 'Pause' : 'Play'}
+        title={isBuffering && reservePercent ? 'Menyiapkan audio ' + reservePercent + '% · Putar sekarang' : isBuffering ? 'Jeda pemuatan audio' : isPlaying ? 'Pause' : 'Play'}
       >
         {#if isBuffering && reservePercent}
           <ReserveIcon percent={reservePercent} size={18} />
-        {:else if isBuffering}
-          <div class="h-4 w-4 animate-spin rounded-full border-2 border-white/30 border-t-white"></div>
-        {:else if isPlaying}
+        {:else if isBuffering || isPlaying}
           <Icon name="pause" size={20} class="text-white" />
         {:else}
           <Icon name="play" size={20} class="text-white" />

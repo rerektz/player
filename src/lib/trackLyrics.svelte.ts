@@ -18,6 +18,10 @@ export function createTrackLyrics(track: () => TrackInfo | null, streamId: () =>
     result = null;
     pending = !!owner;
     if (!owner || !selected) return;
+    if (owner.startsWith('local_') && !ready) {
+      pending = false;
+      return;
+    }
     let active = true;
     const timer = setTimeout(async () => {
       try {

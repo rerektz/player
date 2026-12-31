@@ -1,4 +1,4 @@
-import mqtt, { type MqttClient } from 'mqtt';
+import type { MqttClient } from 'mqtt';
 import type { TrackInfo } from '../types';
 import type { Playlist } from '../library';
 
@@ -71,7 +71,9 @@ function validateHandoff(raw: unknown): HandoffPayload | null {
 
 class DeviceSyncManager {
   private client: MqttClient | null = null;
+  private connecting: Promise<MqttClient> | null = null;
   private handoffScopeId: string | null = null;
+  private scopeRevision = 0;
   private readonly selfSenderId: string = (() => {
     const b = new Uint8Array(8);
     if (typeof crypto !== 'undefined' && crypto.getRandomValues) crypto.getRandomValues(b);
@@ -83,6 +85,7 @@ class DeviceSyncManager {
     const next = userId && /^[a-zA-Z0-9-]{8,64}$/.test(userId) ? userId : null;
     if (this.handoffScopeId === next) return;
     this.handoffScopeId = next;
+    this.scopeRevision++;
     this.handoffCleanup?.();
     this.handoffCleanup = null;
     if (next && this.activeHandoffCb) {
@@ -92,6 +95,12 @@ class DeviceSyncManager {
 
   private async getClient(): Promise<MqttClient> {
     if (this.client && this.client.connected) return this.client;
+    this.connecting ??= this.openClient().finally(() => { this.connecting = null; });
+    return this.connecting;
+  }
+
+  private async openClient(): Promise<MqttClient> {
+    const { default: mqtt } = await import('mqtt');
     return new Promise((resolve, reject) => {
       let settled = false;
       const c = mqtt.connect('wss://broker.hivemq.com:8884/mqtt', {
@@ -220,7 +229,9 @@ class DeviceSyncManager {
     if (!this.handoffScopeId) {
       throw new Error('Masuk ke akun RMusic Cloud untuk Handoff antar perangkat.');
     }
+    const revision = this.scopeRevision;
     const client = await this.getClient();
+    if (revision !== this.scopeRevision) throw new Error('Akun berubah. Handoff dibatalkan.');
     const topic = `${HANDOFF_TOPIC_PREFIX}/${this.handoffScopeId}`;
     const body = JSON.stringify({ ...payload, sender_id: this.selfSenderId });
     await new Promise<void>((res, rej) => {
@@ -233,13 +244,14 @@ class DeviceSyncManager {
     onHandoff: (payload: HandoffPayload) => void
   ): void {
     const topic = `${HANDOFF_TOPIC_PREFIX}/${scopeId}`;
+    const revision = this.scopeRevision;
     (async () => {
       try {
         const client = await this.getClient();
-        if (this.handoffScopeId !== scopeId) return;
+        if (this.scopeRevision !== revision || this.activeHandoffCb !== onHandoff || this.handoffCleanup) return;
         client.subscribe(topic, { qos: 1 });
         const handler = (t: string, message: Buffer) => {
-          if (t !== topic) return;
+          if (t !== topic || this.scopeRevision !== revision || this.activeHandoffCb !== onHandoff) return;
           try {
             if (message.length > 8192) return;
             const payload = validateHandoff(JSON.parse(message.toString()));
@@ -262,11 +274,14 @@ class DeviceSyncManager {
   public listenForHandoff(
     onHandoff: (payload: HandoffPayload) => void
   ): () => void {
+    this.handoffCleanup?.();
+    this.handoffCleanup = null;
     this.activeHandoffCb = onHandoff;
     if (this.handoffScopeId) {
       this.startHandoffSubscription(this.handoffScopeId, onHandoff);
     }
     return () => {
+      if (this.activeHandoffCb !== onHandoff) return;
       this.activeHandoffCb = null;
       this.handoffCleanup?.();
       this.handoffCleanup = null;

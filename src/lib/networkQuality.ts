@@ -32,9 +32,10 @@ export function resolveStreamingQuality(wifi: string, mobile: string, c = connec
 }
 
 // Applies the currently active quality ceiling to the Rust player.
-export async function applyNetworkQuality(wifi: string, mobile: string) {
+export async function applyNetworkQuality(wifi: string, mobile: string, prefetch: boolean, offlineOnly: boolean) {
   await invoke('sync_player_settings', {
     audioQuality: resolveStreamingQuality(wifi, mobile),
-    autoPrefetch: true
+    offlineOnly,
+    autoPrefetch: prefetch && !offlineOnly && !constrainedNetwork()
   });
 }

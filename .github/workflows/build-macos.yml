@@ -1,13 +1,10 @@
-name: Build macOS Release
+name: Test macOS DMG
 
 on:
   workflow_dispatch:
-  push:
-    tags:
-      - 'v*'
 
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -42,17 +39,18 @@ jobs:
       - name: Install frontend dependencies
         run: npm ci
 
-      - name: Build macOS DMG
-        run: npx tauri build --target ${{ matrix.target }}
+      - name: Test frontend
+        run: npm test
+
+      # Tag builds and signed updater archives belong to release.yml.
+      - name: Build and verify standalone DMG
+        run: |
+          npx tauri build --target ${{ matrix.target }} --bundles dmg --config '{"bundle":{"createUpdaterArtifacts":false}}'
+          hdiutil verify target/${{ matrix.target }}/release/bundle/dmg/*.dmg
 
       - name: Upload macOS DMG artifact
         uses: actions/upload-artifact@v4
         with:
           name: rmusic-macos-${{ matrix.target }}
           path: target/${{ matrix.target }}/release/bundle/dmg/*.dmg
-
-      - name: Attach DMG to GitHub Release (tag pushes only)
-        if: startsWith(github.ref, 'refs/tags/v')
-        uses: softprops/action-gh-release@v2
-        with:
-          files: target/${{ matrix.target }}/release/bundle/dmg/*.dmg
+          if-no-files-found: error

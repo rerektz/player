@@ -7,6 +7,11 @@
   import Icon from './Icon.svelte';
 
   interface Props {
+    sessionMetrics: { starts: number; skips: number; finished: number; startupMs: number; stalls: number };
+    personalizationPaused: boolean;
+    hiddenCount: number;
+    onTogglePersonalization: () => void;
+    onResetHidden: () => void;
     recentTracks: TrackInfo[];
     likedTracks: TrackInfo[];
     playlists: CustomPlaylist[];
@@ -20,6 +25,7 @@
   }
 
   let {
+    sessionMetrics, personalizationPaused, hiddenCount, onTogglePersonalization, onResetHidden,
     recentTracks,
     likedTracks,
     playlists,
@@ -136,6 +142,34 @@
         </div>
       </div>
 
+      <section class="space-y-3 rounded-2xl bg-white/[0.045] p-4">
+        <div class="flex items-center justify-between gap-4">
+          <h3 class="text-sm font-bold text-white">Personalisasi</h3>
+          <button type="button" role="switch" aria-checked={!personalizationPaused}
+            aria-label="Personalisasi sesi ini" onclick={onTogglePersonalization}
+            class="rounded-full bg-white/10 px-4 py-2 text-xs font-semibold text-white hover:bg-white/20">
+            {personalizationPaused ? 'Dijeda' : 'Aktif'}
+          </button>
+        </div>
+        <p class="text-xs leading-relaxed text-white/65">Saat dijeda, aktivitas sesi ini tidak mengubah profil selera. Riwayat dan statistik tetap dicatat.</p>
+        {#if hiddenCount}
+          <button type="button" class="text-xs font-semibold text-white/90 hover:underline" onclick={onResetHidden}>
+            Izinkan kembali {hiddenCount} lagu yang disembunyikan
+          </button>
+        {/if}
+      </section>
+
+      {#if sessionMetrics.starts > 0}
+        <section class="space-y-3 rounded-2xl bg-white/[0.045] p-4">
+          <h3 class="text-sm font-bold text-white">Sesi ini</h3>
+          <dl class="grid grid-cols-2 gap-3 text-xs text-white/65">
+            <div><dt>Mulai rata-rata</dt><dd class="text-base text-white">{Math.round(sessionMetrics.startupMs / sessionMetrics.starts)} ms</dd></div>
+            <div><dt>Buffering saat diputar</dt><dd class="text-base text-white">{sessionMetrics.stalls} kali</dd></div>
+            <div><dt>Dilewati sebelum 15 dtk</dt><dd class="text-base text-white">{sessionMetrics.skips}</dd></div>
+            <div><dt>Selesai diputar</dt><dd class="text-base text-white">{sessionMetrics.finished}</dd></div>
+          </dl>
+        </section>
+      {/if}
       <!-- Stream Stats: codec / bitrate / size of the active stream -->
       {#if stream}
         <div class="space-y-3">

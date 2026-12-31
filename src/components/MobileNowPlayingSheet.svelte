@@ -1,6 +1,8 @@
 <script lang="ts">
+  import { createLyricFollow } from '../lib/lyricFollow.svelte';
   import TimedLyric from "./TimedLyric.svelte";
   import { onDestroy } from 'svelte';
+  import { seekShortcut } from '../lib/desktopInput';
   import PlayerCover from './PlayerCover.svelte';
   import ReserveIcon from "./ReserveIcon.svelte";
   import type { TrackInfo, TrackLyrics, ResolvedStream } from '../types';
@@ -301,17 +303,17 @@
     return ratio * durationSecs;
   }
   function handleScrubDown(e: PointerEvent) {
-    if (durationSecs <= 0) return;
+    if (durationSecs <= 0 || !e.isPrimary || e.button !== 0) return;
     scrubberEl?.setPointerCapture(e.pointerId);
     isDraggingScrubber = true;
     dragSeekValue = computeSeekFromPointer(e.clientX);
   }
   function handleScrubMove(e: PointerEvent) {
-    if (!isDraggingScrubber) return;
+    if (!isDraggingScrubber || !e.isPrimary) return;
     dragSeekValue = computeSeekFromPointer(e.clientX);
   }
   function handleScrubUp(e: PointerEvent) {
-    if (!isDraggingScrubber) return;
+    if (!isDraggingScrubber || !e.isPrimary) return;
     const target = computeSeekFromPointer(e.clientX);
     isDraggingScrubber = false;
     onSeek(target);
@@ -324,12 +326,8 @@
   let romanizeOn = $state(isRomanizeEnabled());
   let romanLines = $state<string[]>([]);
   let lyricsOffset = $state(0);
-  let userScrollingLyrics = $state(false);
-  let lastScrolledLyricIndex = -1;
-  let userScrollTimeout: any = null;
   onDestroy(() => {
     clearTimeout(closeTimer);
-    clearTimeout(userScrollTimeout);
     clearTimeout(likeFlashTimer);
   });
 
@@ -395,14 +393,6 @@
     return () => { active = false; };
   });
 
-  function onLyricsUserScroll() {
-    userScrollingLyrics = true;
-    clearTimeout(userScrollTimeout);
-    userScrollTimeout = setTimeout(() => {
-      userScrollingLyrics = false;
-    }, 4000);
-  }
-
   function formatTime(seconds: number): string {
     if (!seconds || isNaN(seconds) || seconds < 0) return '0:00';
     const m = Math.floor(seconds / 60);
@@ -418,25 +408,7 @@
 
   let activeLyricIndex = $derived(findActiveLyricIndex(lyrics?.lines || [], lyricPos, lyricsOffset));
 
-  $effect(() => {
-    void currentTrack?.id;
-    void lyrics;
-    void activeMode;
-    lastScrolledLyricIndex = -1;
-    userScrollingLyrics = false;
-    clearTimeout(userScrollTimeout);
-    if (lyricsContainerEl) lyricsContainerEl.scrollTop = 0;
-  });
-
-  $effect(() => {
-    // Guard per-index: only scroll when the active line actually changes.
-    const idx = activeLyricIndex;
-    if (activeMode === 'lyrics' && lyricsContainerEl && idx >= 0 && !userScrollingLyrics && idx !== lastScrolledLyricIndex) {
-      lastScrolledLyricIndex = idx;
-      const buttons = lyricsContainerEl.querySelectorAll('button');
-      buttons[idx]?.scrollIntoView({ behavior: 'auto', block: 'center' });
-    }
-  });
+  const follow = createLyricFollow(() => lyricsContainerEl, () => lyrics?.lines, () => activeLyricIndex);
 
   let displayProgress = $derived(
     isDraggingScrubber
@@ -461,8 +433,6 @@
     return 'Buka lirik';
   });
 </script>
-
-<svelte:window onkeydown={(e) => e.key === 'Escape' && requestClose()} />
 
 <!-- svelte-ignore a11y_no_static_element_interactions -->
 <div
@@ -649,39 +619,41 @@
       <div class="relative flex-1 min-h-0 flex flex-col">
         <div
           bind:this={lyricsContainerEl}
-          onwheel={onLyricsUserScroll}
           ontouchstart={(event) => {
-            onLyricsUserScroll();
             if (event.currentTarget.scrollTop <= 1 && event.touches.length === 1) {
               handleHeaderTouchStart(event);
               lyricPull = true;
             }
           }}
           style="mask-image: linear-gradient(to bottom, transparent 0%, black 8%, black 88%, transparent 100%); -webkit-mask-image: linear-gradient(to bottom, transparent 0%, black 8%, black 88%, transparent 100%);"
-          class="flex-1 overflow-y-auto overscroll-contain no-scrollbar py-10 space-y-5 text-left min-h-0 px-2"
+          class="flex-1 overflow-y-auto overscroll-contain no-scrollbar [overflow-anchor:none] text-left min-h-0 px-2 {lyrics?.lines.length ? '' : 'py-10'}"
         >
           {#if lyrics?.lines && lyrics.lines.length > 0}
-            {#each lyrics.lines as line, i}
-              {@const distance = Math.abs(i - activeLyricIndex)}
-              {@const isCurrent = i === activeLyricIndex}
-              <button
-                type="button"
-                onclick={() => onSeek(line.start_secs ?? line.start_time ?? 0)}
-                class="w-full text-left font-black transition-[color,opacity] duration-150 block py-1.5 {isCurrent ? 'text-2xl sm:text-3xl text-white opacity-100' : distance === 1 ? 'text-xl sm:text-2xl text-white/60 hover:opacity-80' : 'text-lg sm:text-xl text-white/45 hover:opacity-60'}"
-              >
-                <div class="leading-snug"><TimedLyric {line} position={i === activeLyricIndex ? lyricPos + lyricsOffset : null} /></div>
-                {#if showTranslation && mobileTranslations[i] && mobileTranslations[i].trim().toLowerCase() !== line.text.trim().toLowerCase()}
-                  <div class="text-xs sm:text-sm font-medium mt-0.5 transition-colors duration-200 {isCurrent ? 'text-white/75' : distance === 1 ? 'text-white/50' : 'text-white/35'}">
-                    {mobileTranslations[i]}
-                  </div>
-                {/if}
-                {#if romanLines[i] && romanLines[i] !== line.text}
-                  <div class="text-xs font-medium mt-0.5 transition-colors duration-200 {isCurrent ? 'text-white/60' : distance === 1 ? 'text-white/40' : 'text-white/25'}">
-                    {romanLines[i]}
-                  </div>
-                {/if}
-              </button>
-            {/each}
+            <div data-lyric-rows class="space-y-5 [overflow-wrap:anywhere]">
+              {#each lyrics.lines as line, i}
+                {@const distance = Math.abs(i - activeLyricIndex)}
+                {@const isCurrent = i === activeLyricIndex}
+                <button
+                  type="button"
+                  data-lyric-idx={i}
+                  aria-current={isCurrent ? "true" : undefined}
+                  onclick={() => follow.seek(line, lyricsOffset, onSeek)}
+                  class="w-full text-left font-black transition-[color,opacity] duration-150 block py-1.5 {isCurrent ? 'text-2xl sm:text-3xl text-white opacity-100' : distance === 1 ? 'text-xl sm:text-2xl text-white/60 hover:opacity-80' : 'text-lg sm:text-xl text-white/45 hover:opacity-60'}"
+                >
+                  <div class="leading-snug"><TimedLyric {line} position={i === activeLyricIndex ? lyricPos + lyricsOffset : null} /></div>
+                  {#if showTranslation && mobileTranslations[i] && mobileTranslations[i].trim().toLowerCase() !== line.text.trim().toLowerCase()}
+                    <div class="text-xs sm:text-sm font-medium mt-0.5 transition-colors duration-200 {isCurrent ? 'text-white/75' : distance === 1 ? 'text-white/50' : 'text-white/35'}">
+                      {mobileTranslations[i]}
+                    </div>
+                  {/if}
+                  {#if romanLines[i] && romanLines[i] !== line.text}
+                    <div class="text-xs font-medium mt-0.5 transition-colors duration-200 {isCurrent ? 'text-white/60' : distance === 1 ? 'text-white/40' : 'text-white/25'}">
+                      {romanLines[i]}
+                    </div>
+                  {/if}
+                </button>
+              {/each}
+            </div>
           {:else if lyrics?.plain_lyrics}
             <div class="space-y-4 py-4 text-left">
               {#each lyrics.plain_lyrics.split('\n') as pLine, i}
@@ -704,14 +676,10 @@
           {/if}
         </div>
 
-        {#if userScrollingLyrics && activeLyricIndex >= 0}
+        {#if follow.paused && activeLyricIndex >= 0}
           <button
             type="button"
-            onclick={() => {
-              userScrollingLyrics = false;
-              const buttons = lyricsContainerEl?.querySelectorAll('button');
-              buttons?.[activeLyricIndex]?.scrollIntoView({ behavior: 'smooth', block: 'center' });
-            }}
+            onclick={follow.resume}
             class="absolute bottom-3 left-1/2 -translate-x-1/2 z-20 px-3.5 py-1.5 rounded-full bg-white text-black text-xs font-semibold flex items-center gap-1.5 shadow-xl active:scale-95 transition-transform cursor-pointer"
           >
             <Icon name="chevron-down" size={14} />
@@ -917,7 +885,14 @@
         onpointerdown={handleScrubDown}
         onpointermove={handleScrubMove}
         onpointerup={handleScrubUp}
-        onpointercancel={handleScrubUp}
+        onpointercancel={(e) => { if (e.isPrimary) isDraggingScrubber = false; }}
+        onlostpointercapture={(e) => { if (e.isPrimary) isDraggingScrubber = false; }}
+        onkeydown={(e) => {
+          const next = seekShortcut(e, positionSecs, durationSecs);
+          if (next === undefined) return;
+          e.preventDefault();
+          onSeek(next);
+        }}
         class="relative flex items-center h-6 cursor-pointer touch-none select-none"
       >
         <div class="w-full {isDraggingScrubber ? 'h-1.5' : 'h-[3.5px]'} rounded-full bg-white/25 overflow-visible relative transition-[height] duration-100">
@@ -953,16 +928,13 @@
       <button
         type="button"
         onclick={onTogglePlay}
-        disabled={isBuffering && !reservePercent}
         class="rm-btn-play h-14 w-14 rounded-full flex items-center justify-center cursor-pointer"
-        aria-label={isBuffering ? (reservePercent ? 'Putar sekarang' : 'Memuat audio') : isPlaying ? 'Pause' : 'Play'}
-        title={isBuffering && reservePercent ? 'Menyiapkan audio ' + reservePercent + '% · Putar sekarang' : isPlaying ? 'Pause' : 'Play'}
+        aria-label={isBuffering ? (reservePercent ? 'Putar sekarang' : 'Jeda pemuatan audio') : isPlaying ? 'Pause' : 'Play'}
+        title={isBuffering && reservePercent ? 'Menyiapkan audio ' + reservePercent + '% · Putar sekarang' : isBuffering ? 'Jeda pemuatan audio' : isPlaying ? 'Pause' : 'Play'}
       >
         {#if isBuffering && reservePercent}
           <ReserveIcon percent={reservePercent} size={22} />
-        {:else if isBuffering}
-          <div class="h-5 w-5 animate-spin rounded-full border-2 border-current/25 border-t-current"></div>
-        {:else if isPlaying}
+        {:else if isBuffering || isPlaying}
           <Icon name="pause" size={24} class="text-current" />
         {:else}
           <Icon name="play" size={24} filled={true} class="text-current" />

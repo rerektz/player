@@ -21,30 +21,34 @@ jobs:
         include:
           - label: windows-x64
             platform: windows-latest
-            args: --target x86_64-pc-windows-msvc
-            bundle_glob: target/x86_64-pc-windows-msvc/release/bundle/nsis/*.exe
+            target: x86_64-pc-windows-msvc
+            files: |
+              target/x86_64-pc-windows-msvc/release/bundle/nsis/*.exe
+              target/x86_64-pc-windows-msvc/release/bundle/nsis/*.exe.sig
           - label: macos-arm64
             platform: macos-latest
-            args: --target aarch64-apple-darwin
-            bundle_glob: target/aarch64-apple-darwin/release/bundle/macos/*.tar.gz
+            target: aarch64-apple-darwin
+            files: staged/macos-arm64/*
           - label: macos-x64
             platform: macos-latest
-            args: --target x86_64-apple-darwin
-            bundle_glob: target/x86_64-apple-darwin/release/bundle/macos/*.tar.gz
+            target: x86_64-apple-darwin
+            files: staged/macos-x64/*
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
-          node-version: 20
+          node-version: 22
           cache: npm
       - name: Install Rust targets
         working-directory: .
         run: |
           rustup update
-          rustup target add ${{ matrix.platform == 'windows-latest' && 'x86_64-pc-windows-msvc' || (matrix.label == 'macos-arm64' && 'aarch64-apple-darwin' || 'x86_64-apple-darwin') }}
+          rustup target add ${{ matrix.target }}
       - uses: swatinem/rust-cache@v2
       - name: Install frontend deps
         run: npm ci
+      - name: Test frontend
+        run: npm test
       - name: Write updater signing key
         shell: bash
         env:
@@ -53,15 +57,17 @@ jobs:
           printf '%s' "$TAURI_SIGNING_PRIVATE_KEY" > "$RUNNER_TEMP/updater.key"
           echo "TAURI_SIGNING_PRIVATE_KEY=$RUNNER_TEMP/updater.key" >> "$GITHUB_ENV"
       - name: Build (Tauri bundle + updater artifacts)
-        run: npx tauri build ${{ matrix.args }}
-      - name: Upload bundle + latest.json fragment
+        run: npx tauri build --target ${{ matrix.target }}
+      - name: Verify DMG and separate Mac updater packages by architecture
+        if: runner.os == 'macOS'
+        run: |
+          node scripts/stage-macos.mjs ${{ matrix.target }}
+          hdiutil verify staged/${{ matrix.label }}/*.dmg
+      - name: Upload bundle and signature
         uses: actions/upload-artifact@v4
         with:
           name: bundle-${{ matrix.label }}
-          path: |
-            ${{ matrix.bundle_glob }}
-            ${{ matrix.bundle_glob }}.sig
-            **/latest.json
+          path: ${{ matrix.files }}
           if-no-files-found: error
 
   android:
@@ -71,7 +77,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
-          node-version: 20
+          node-version: 22
           cache: npm
       - uses: actions/setup-java@v4
         with:
@@ -87,8 +93,28 @@ jobs:
       - name: Install frontend deps
         run: npm ci
       - name: Build APK
-        run: npx tauri android build --apk --target aarch64
+        id: apk
+        shell: bash
+        env:
+          RMUSIC_KEYSTORE_BASE64: ${{ github.event_name == 'push' && secrets.RMUSIC_KEYSTORE_BASE64 || '' }}
+          RMUSIC_KEYSTORE_PASSWORD: ${{ github.event_name == 'push' && secrets.RMUSIC_KEYSTORE_PASSWORD || '' }}
+          RMUSIC_KEY_ALIAS: ${{ github.event_name == 'push' && secrets.RMUSIC_KEY_ALIAS || '' }}
+          RMUSIC_KEY_PASSWORD: ${{ github.event_name == 'push' && secrets.RMUSIC_KEY_PASSWORD || '' }}
+        run: |
+          if [[ "$GITHUB_EVENT_NAME" == push ]]; then
+            if [[ -z "$RMUSIC_KEYSTORE_BASE64" || -z "$RMUSIC_KEYSTORE_PASSWORD" || -z "$RMUSIC_KEY_ALIAS" ]]; then
+              echo "::warning::Skipping public APK because Android release signing is not configured."
+              exit 0
+            fi
+            export RMUSIC_RELEASE_KEYSTORE="$RUNNER_TEMP/rmusic-release.jks"
+            (umask 077 && printf '%s' "$RMUSIC_KEYSTORE_BASE64" | base64 --decode > "$RMUSIC_RELEASE_KEYSTORE")
+            unset RMUSIC_KEYSTORE_BASE64
+            if [[ -z "$RMUSIC_KEY_PASSWORD" ]]; then unset RMUSIC_KEY_PASSWORD; fi
+          fi
+          npx tauri android build --apk --target aarch64
+          echo "built=true" >> "$GITHUB_OUTPUT"
       - uses: actions/upload-artifact@v4
+        if: steps.apk.outputs.built == 'true'
         with:
           name: bundle-android
           path: src-tauri/gen/android/app/build/outputs/apk/universal/release/app-universal-release.apk
@@ -97,7 +123,7 @@ jobs:
   release:
     name: publish-release
     needs: [build, android]
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -110,16 +136,34 @@ jobs:
           mkdir -p release-out
           find artifacts -name '*.exe' -exec cp {} release-out/RMusic-Setup.exe \;
           find artifacts -name 'app-universal-release.apk' -exec cp {} release-out/RMusic.apk \;
+          find artifacts -name '*.dmg' -exec cp {} release-out/ \;
           find artifacts -name '*.tar.gz' -exec cp {} release-out/ \;
           find artifacts -name '*.tar.gz.sig' -exec cp {} release-out/ \;
           find artifacts -name '*.exe.sig' -exec cp {} release-out/ \;
           python3 scripts/gen_latest.py artifacts release-out/latest.json "${GITHUB_REF_NAME#v}" src-tauri/gen/android/app/build.gradle.kts
+          python3 - <<'PY'
+          import json
+          from pathlib import Path
+          out = Path('release-out')
+          platforms = json.loads((out / 'latest.json').read_text())['platforms']
+          for key, filename in {
+              'darwin-aarch64': 'RMusic-macos-arm64.app.tar.gz',
+              'darwin-x86_64': 'RMusic-macos-x64.app.tar.gz',
+              'windows-x86_64': 'RMusic-Setup.exe',
+          }.items():
+              entry = platforms[key]
+              if not entry['signature'] or not entry['url'].endswith('/' + filename) or not (out / filename).stat().st_size:
+                  raise SystemExit(f'Invalid updater package for {key}')
+          PY
           ls -la release-out
       - name: Publish GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create "${{ github.ref_name }}" release-out/* \
-            --repo "${{ github.repository }}" \
-            --title "RMusic ${{ github.ref_name }}" \
-            --generate-notes
+          # The independent iOS workflow may have already attached the IPA.
+          if gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$GITHUB_REF_NAME" release-out/* --repo "$GITHUB_REPOSITORY"
+          else
+            gh release create "$GITHUB_REF_NAME" release-out/* --repo "$GITHUB_REPOSITORY" \
+              --title "RMusic $GITHUB_REF_NAME" --generate-notes
+          fi

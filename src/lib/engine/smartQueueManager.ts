@@ -18,6 +18,7 @@ export class SmartQueueManager {
   }
 
   public logTrackPlayed(track: TrackInfo): void {
+    if (tasteProfile.paused) return;
     if (!track || !track.id) return;
     this.sessionHistory.push({
       id: track.id,
@@ -32,6 +33,7 @@ export class SmartQueueManager {
   }
 
   public logTrackCompleted(track: TrackInfo): void {
+    if (tasteProfile.paused) return;
     if (!track || !track.id) return;
     this.completedTracksSession.push(track);
     if (this.completedTracksSession.length > 20) {
@@ -104,8 +106,10 @@ export class SmartQueueManager {
     invokeFn: <T>(cmd: string, args?: any) => Promise<T>,
     currentTrack: TrackInfo,
     currentQueue: TrackInfo[],
-    includeHistory = true
+    includeHistory = true,
+    isCurrent: () => boolean = () => true
   ): Promise<TrackInfo[]> {
+    if (!currentTrack?.id || currentTrack.id.startsWith('local_') || !isCurrent()) return [];
     const seeds: TrackInfo[] = [];
 
     // Seed 1: Current track
@@ -114,7 +118,7 @@ export class SmartQueueManager {
     // Seed 2: Last completed track in session (different from current)
     for (let i = this.completedTracksSession.length - 1; includeHistory && i >= 0; i--) {
       const prev = this.completedTracksSession[i];
-      if (prev.id !== currentTrack.id && !seeds.some(s => s.id === prev.id)) {
+      if (!prev.id.startsWith('local_') && !tasteProfile.isBuried(prev.id) && prev.id !== currentTrack.id && !seeds.some(s => s.id === prev.id)) {
         seeds.push(prev);
         break;
       }
@@ -132,6 +136,7 @@ export class SmartQueueManager {
       })
     );
 
+    if (!isCurrent()) return [];
     const fetchedPool: TrackInfo[] = [];
     // Compare positions within each source, independent of response size or order.
     const bestRank = new Map<string, number>();
@@ -153,6 +158,7 @@ export class SmartQueueManager {
     if (!cleanList.length && currentTrack) {
       try {
         const fallback = await invokeFn<TrackInfo[]>('search_tracks', { query: currentTrack.artist || currentTrack.title });
+        if (!isCurrent()) return [];
         if (Array.isArray(fallback)) {
           fetchedPool.length = 0;
           bestRank.clear();
@@ -165,11 +171,22 @@ export class SmartQueueManager {
       }
     }
 
+    const sessionArtists = new Set(this.completedTracksSession.slice(-4).map(t => normalizeArtist(t.artist)));
+    const contextual = new Set(tasteProfile.getTimeOfDayPreferences().topArtists);
+    const now = Date.now();
     const scored = cleanList.map(track => {
       const rank = bestRank.get(track.id) ?? 0;
       const consensus = ((seedHits.get(track.id) ?? 1) - 1) * 4;
       const affinity = Math.min(20, Math.max(-10, tasteProfile.getAffinityScoreForTrack(track)));
-      return { track, score: 10 / (1 + rank / 8) + consensus + affinity * 0.5 };
+      const artist = normalizeArtist(track.artist);
+      const prior = tasteProfile.getTrackAffinity(track.id);
+      const ageDays = prior ? Math.max(0, now - prior.lastPlayed) / 86400000 : 0;
+      const session = (sessionArtists.has(artist) ? 0.65 : 0) + (contextual.has(artist) ? 0.35 : 0);
+      const discovery = !prior?.playCount ? 1 : 0;
+      const rewind = prior?.completionCount && ageDays >= 14 ? 1 : 0;
+      const fatigue = prior ? Math.min(6, prior.consecutiveSkips * 2 + (ageDays < 1 ? 2 : 0)) : 0;
+      const personal = 0.5 * affinity + 0.25 * session * 10 + 0.15 * discovery * 10 + 0.1 * rewind * 10;
+      return { track, score: 10 / (1 + rank / 8) + consensus + personal - fatigue };
     });
     scored.sort((a, b) => b.score - a.score);
 

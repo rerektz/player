@@ -42,7 +42,9 @@ data = {
     "notes": "",
     "pub_date": __import__("datetime").datetime.now(__import__("datetime").timezone.utc).isoformat(),
     "platforms": platforms,
-    "android": {"versionCode": vc, "url": f"{BASE}/RMusic.apk"},
 }
+apk = out_path.parent / "RMusic.apk"
+if apk.is_file() and apk.stat().st_size:
+    data["android"] = {"versionCode": vc, "url": f"{BASE}/RMusic.apk"}
 out_path.write_text(json.dumps(data, indent=2), encoding="utf-8")
-print(f"wrote {out_path} platforms={sorted(platforms)} android.versionCode={vc}")
+print(f"wrote {out_path} platforms={sorted(platforms)} android={'android' in data}")

@@ -1,6 +1,7 @@
 <script lang="ts">
   import { getHighResCoverUrl } from '../utils/audioInfo';
   import type { TrackInfo } from '../types';
+  import { getContext, onDestroy } from 'svelte';
   import Icon from './Icon.svelte';
 
   interface Props {
@@ -31,6 +32,15 @@
     onQueueNext
   }: Props = $props();
 
+  const defaultNext = getContext<((track: TrackInfo) => void) | undefined>('rmusic-play-next');
+  onDestroy(clearLongPressTimer);
+  let suppressTapUntil = 0;
+  function cancelTouch() {
+    clearLongPressTimer();
+    isSwiping = false;
+    touchDeltaX = 0;
+    isVerticalScroll = false;
+  }
   let touchStartX = $state(0);
   let touchStartY = $state(0);
   let touchDeltaX = $state(0);
@@ -54,6 +64,7 @@
   }
 
   function handleTouchStart(e: TouchEvent) {
+    if (e.touches.length !== 1) { cancelTouch(); return; }
     if ((e.target as HTMLElement | null)?.closest('button, a, input')) return;
     clearLongPressTimer();
     longPressTriggered = false;
@@ -118,11 +129,14 @@
       return;
     }
     if (!isSwiping) return;
-    if (!isVerticalScroll && touchDeltaX >= 55 && onQueueNext) {
+    const enqueue = onQueueNext ?? defaultNext;
+    if (!isVerticalScroll && touchDeltaX >= 55 && enqueue) {
+      if (e?.cancelable) e.preventDefault();
+      suppressTapUntil = performance.now() + 350;
       if (typeof navigator !== 'undefined' && 'vibrate' in navigator) {
         try { navigator.vibrate(12); } catch {}
       }
-      onQueueNext(track);
+      enqueue(track);
     }
     touchDeltaX = 0;
     isSwiping = false;
@@ -137,7 +151,8 @@
   ontouchstart={handleTouchStart}
   ontouchmove={handleTouchMove}
   ontouchend={handleTouchEnd}
-  ontouchcancel={handleTouchEnd}
+  ontouchcancel={cancelTouch}
+  style:touch-action="pan-y pinch-zoom"
 >
   <!-- Mobile Swipe-to-Queue Background Pill -->
   {#if touchDeltaX > 10}
@@ -162,7 +177,7 @@
         e.dataTransfer.effectAllowed = 'copy';
       }
     }}
-    onclick={() => { if (!longPressTriggered) onPlay(); }}
+    onclick={() => { if (!longPressTriggered && performance.now() >= suppressTapUntil) onPlay(); }}
     onkeydown={(e) => e.key === 'Enter' && onPlay()}
     oncontextmenu={(e) => {
       e.preventDefault();

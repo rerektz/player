@@ -8,7 +8,15 @@ export default defineConfig({
   base: './',
   build: {
     // shortcut: no sourcemaps in prod — ship minimal internals, re-enable only when profiling
-    sourcemap: false
+    sourcemap: false,
+    // Keep the shared cloud SDK in a stable chunk across UI-only releases.
+    rolldownOptions: {
+      output: {
+        codeSplitting: {
+          groups: [{ name: 'supabase', test: /[\\/]node_modules[\\/]@supabase[\\/]/ }]
+        }
+      }
+    }
   },
   plugins: [tailwindcss(), svelte()],
   clearScreen: false,

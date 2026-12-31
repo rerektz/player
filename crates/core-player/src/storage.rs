@@ -482,8 +482,12 @@ impl StorageManager {
         self.schedule_save();
     }
 
-    pub async fn update_settings(&self, settings: AppSettings) {
+    pub async fn update_settings(&self, mut settings: AppSettings) {
         let mut guard = self.db.write().await;
+        // EQ is edited independently. A settings dialog can hold an older snapshot.
+        settings.eq_bass_db = guard.settings.eq_bass_db;
+        settings.eq_mid_db = guard.settings.eq_mid_db;
+        settings.eq_treble_db = guard.settings.eq_treble_db;
         guard.settings = settings;
         drop(guard);
         self.schedule_save();
@@ -512,6 +516,21 @@ impl StorageManager {
 #[cfg(test)]
 mod tests {
     use super::StorageManager;
+
+    #[tokio::test]
+    async fn older_settings_snapshot_does_not_reset_live_eq() {
+        let dir = std::env::temp_dir().join(format!("rmusic-eq-{}", std::process::id()));
+        let storage = StorageManager::new(dir.clone());
+        let mut snapshot = storage.get_settings().await;
+        storage.update_eq_shelves(2.5, -1.0, 1.5).await;
+        snapshot.prefetch_next = false;
+        storage.update_settings(snapshot).await;
+        storage.flush_pending().await.unwrap();
+        let saved = StorageManager::new(dir.clone()).get_settings().await;
+        assert!(!saved.prefetch_next);
+        assert_eq!((saved.eq_bass_db, saved.eq_mid_db, saved.eq_treble_db), (2.5, -1.0, 1.5));
+        let _ = std::fs::remove_dir_all(dir);
+    }
 
     #[tokio::test]
     async fn appearance_survives_reopening_library() {

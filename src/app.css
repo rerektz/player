@@ -613,7 +613,7 @@ img[data-broken='true'] {
   *, *::before, *::after {
     animation-duration: 0.01ms !important;
     animation-iteration-count: 1 !important;
-    transition-duration: 0.01ms !important;
+    transition-duration: 0s !important;
   }
 }
 
@@ -639,7 +639,7 @@ img[data-broken='true'] {
 
 /* High Performance Mode: strip UI animation & glass blur cost on weak devices */
 .hp-mode *, .hp-mode *::before, .hp-mode *::after {
-  transition-duration: 0.01ms !important;
+  transition-duration: 0s !important;
   animation-duration: 0.01ms !important;
   animation-iteration-count: 1 !important;
 }

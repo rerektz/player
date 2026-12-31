@@ -887,6 +887,7 @@ async fn play_local_file(
     artist: String,
     _album: Option<String>,
     duration_secs: Option<u64>,
+    start_secs: Option<f32>,
     state: State<'_, AppState>,
 ) -> Result<ResolvedStream, String> {
     let p = std::path::PathBuf::from(&file_path);
@@ -914,7 +915,7 @@ async fn play_local_file(
         is_local: true,
         canvas_url: None,
     };
-    state.player.play_local(p, meta).await.map_err(|e| e.to_string())
+    state.player.play_local(p, meta, start_secs.unwrap_or_default()).await.map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -1112,9 +1113,11 @@ async fn fetch_radio(
 #[tauri::command]
 async fn sync_player_settings(
     audio_quality: String,
-    _auto_prefetch: Option<bool>,
+    auto_prefetch: Option<bool>,
+    offline_only: Option<bool>,
     state: State<'_, AppState>,
 ) -> Result<(), String> {
+    state.player.set_network_policy(auto_prefetch.unwrap_or(true), offline_only.unwrap_or(false));
     state.player.set_quality_preference(audio_quality).await;
     Ok(())
 }
